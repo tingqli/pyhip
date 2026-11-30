@@ -61,7 +61,7 @@ def save(fig, name):
 
 
 def fig_dataflow():
-    fig, ax = canvas(15.5, 7.0, (0, 23.2), (0, 10))
+    fig, ax = canvas(15.5, 6.2, (0, 23.2), (1.1, 10))
     box(ax, 4.1, 8.3, 4.7, 1.2, "W1 [E, 2I, H] FP8, shuffle_weight(16,16)\nw1_scale [E, 2I/128, H/128] FP32", fc=B_C)
     box(ax, 14.3, 8.3, 4.7, 1.2, "W2 [E, H, I] FP8, shuffle_weight(16,16)\nw2_scale [E, H/128, I/128] FP32", fc=B_C)
     box(ax, 0.0, 5.9, 3.5, 1.3, "a1 [T, H] FP8\na1_scale_t [H/128, T] FP32", fc=A_C)
@@ -78,15 +78,14 @@ def fig_dataflow():
         arrow(ax, p0, p1)
     arrow(ax, (10.2, 5.0), (8.0, 5.6), rad=0.2)
     arrow(ax, (12.9, 5.0), (15.0, 5.6), rad=-0.2)
-    box(ax, 0.0, 1.25, 23.0, 0.95, "aiter path  fused_moe_a8w8_blockscale_gfx942:   sort (empty moe_buf)  ->  moe_route_counts  ->  "
-        "moe_zero_rows  ->  GateUp BM256 (bm128)  ->  Down BM256 (single_store, bm128)", fs=8.5, ha="left", ec="#555555")
-    box(ax, 0.0, 0.1, 23.0, 0.95, "sort / mixed path  fused_moe_a8w8_blockscale_gfx942_sort, _mixed:   sort (moe_buf = out, zeroed)  ->  "
-        "merged GateUp  ->  merged Down (atomics);   more than 2048 sort blocks: BM256 + bm128", fs=8.5, ha="left", ec="#555555")
+    box(ax, 0.0, 1.25, 23.0, 0.95, "fused_moe_a8w8_blockscale_gfx942:   sort (empty moe_buf)  ->  clear out, or above 2048 tokens "
+        "moe_route_counts -> moe_zero_rows  ->  GateUp  ->  Down;   per block: BM256 or BM128 pipeline",
+        fs=8.2, ha="left", ec="#555555")
     save(fig, "dataflow.png")
 
 
 def fig_sort_table():
-    fig, ax = canvas(14.5, 6.2, (0, 26), (-58, 330), invert=True)
+    fig, ax = canvas(14.5, 6.4, (0, 26), (-58, 340), invert=True)
     blocks = [(0, 3, 256), (1, 3, 70), (2, 7, 200), (3, 9, 128), (4, 12, 9)]
     width, step = 1.9, 2.5
     for i, (b, e, valid) in enumerate(blocks):
@@ -102,8 +101,10 @@ def fig_sort_table():
                  bbox=dict(facecolor="white", edgecolor="none", pad=1.0))
         text(ax, x + width / 2, -12, f"block {b}\nexpert {e}", ha="center", fs=8)
         big = valid > 128
-        box(ax, x - 0.1, 268, width + 0.2, 34, "route at row 128\n-> BM256 task" if big else "<= 128 routes\n-> bm128 / pair",
-            fc="#c9e7c3" if big else "#fde3c8", fs=7)
+        tail = not big and i > 0 and blocks[i - 1][1] == e
+        label = "route at row 128\n-> BM256 pipeline" if big else (
+            f"BM128: continues\nexpert {e}: 8 slices,\ncached B loads" if tail else "BM128: expert's only\nblock: S slices,\nB non-temporal")
+        box(ax, x - 0.2, 268, width + 0.4, 44, label, fc="#c9e7c3" if big else ("#f9c58d" if tail else "#fde3c8"), fs=6.4)
     x = 0.6 + 5 * step
     box(ax, x, 0, width, 256, "spare\ncapacity\n(never\nread)", fc="#bdbdbd", hatch="xx", fs=8, tbg="white")
     text(ax, x + width / 2, -12, "block 5\n(sort spare)", ha="center", fs=8)
@@ -321,8 +322,8 @@ def fig_gateup_b_lds():
 
 
 def fig_lds_layout():
-    fig, ax = canvas(16, 8.6, (-9, 70), (-2, 29.5), invert=True)
-    text(ax, -9, -1.2, "(a) LDS of the BM256 / merged kernels: 64 KiB per workgroup (1 workgroup per CU), offsets in KiB", fs=9.5,
+    fig, ax = canvas(16, 7.3, (-9, 70), (-2, 22.8), invert=True)
+    text(ax, -9, -1.2, "(a) LDS of the GateUp / Down kernels: 64 KiB per workgroup (1 workgroup per CU), offsets in KiB", fs=9.5,
          weight="bold")
 
     def bar(y, label, parts):
@@ -332,22 +333,16 @@ def fig_lds_layout():
 
     for k in range(0, 65, 8):
         text(ax, k, 0.3, str(k), ha="center", fs=7)
-    bar(0.8, "BM256 K loop", [(8 * p, 8, f"A pkt {p}", A_C) for p in range(4)] + [(32 + 8 * q, 8, f"B pkt {q}", B_C) for q in range(4)])
+    bar(0.8, "K loop", [(8 * p, 8, f"A pkt {p}", A_C) for p in range(4)] + [(32 + 8 * q, 8, f"B pkt {q}", B_C) for q in range(4)])
     bar(2.4, "GateUp epilogue", [(0, 32, "FP8 tile 256 rows x 128 B (same swizzle)", O_C), (32, 4, "rowmax", S_C)])
     bar(4.0, "Down epilogue", [(0, 17, "8 waves x 16 rows x 34 dwords (transpose)", O_C)])
-    bar(5.8, "scan (merged)", [(0, 1.2, "", S_C)])
-    text(ax, 1.6, 6.4, "dwords 0-7: wave totals, dword 8: block id; a barrier frees them before the task", fs=7)
-    bar(7.4, "pair GateUp K loop", [(0, 16, "A tile 128 rows x 128 B", A_C), (32, 4, "sa", S_C)])
-    bar(9.0, "pair GateUp epilogue", [(0, 16, "FP8 tile, half 0", O_C), (16, 16, "FP8 tile, half 1", O_C), (32, 4, "rowmax", S_C)])
-    bar(10.6, "pair Down K loop", [(0, 16, "A tile 128 rows x 128 B", A_C), (16, 0.5, "", S_C)])
-    text(ax, 17, 11.2, "sa (128 f32)", fs=7)
-    bar(12.2, "pair Down epilogue", [(0, 9, "8 x 16 x 18 dwords", O_C)])
     text(ax, 37, 3.0, "rowmax: [row][wave_n] f32 (4 KiB)", fs=7)
-    text(ax, 37, 8.0, "sa: A scale per row (K loop),", fs=7)
-    text(ax, 37, 8.6, "rowmax [row][wave] (epilogue)", fs=7)
-    text(ax, -9, 14.6, "A pair task never stages B in LDS: every wave streams its own weight rows into VGPRs.", fs=8)
-    x0, y0, s = 2, 18.4, 1.25
-    text(ax, -9, 16.3, "(b) XOR swizzle of a 128 B row: logical 16 B chunk c of row r lives in physical slot (r ^ c) & 7", fs=9.5,
+    bar(5.6, "BM128 K loop", [(0, 16, "A tile 0 (128 rows x 128 B)", A_C), (16, 16, "A tile 1", A_C), (32, 1, "sa", S_C)])
+    bar(7.2, "BM128 epilogue", [(0, 16, "GateUp: FP8 tile / Down: transposes (4.5 KiB)", O_C), (16, 2, "rm", S_C)])
+    text(ax, 34, 6.2, "sa: one A scale per row of each tile; K blocks alternate the tiles (written by waves 4-7, read by waves 0-3)", fs=7)
+    text(ax, 19, 7.8, "rm: rowmax [row][compute wave] f32 (GateUp, 2 KiB)", fs=7)
+    x0, y0, s = 2, 11.7, 1.25
+    text(ax, -9, 9.6, "(b) XOR swizzle of a 128 B row: logical 16 B chunk c of row r lives in physical slot (r ^ c) & 7", fs=9.5,
          weight="bold")
     colors = plt.cm.Set3.colors
     text(ax, x0 + 4 * s, y0 - 0.95, "logical chunk c", ha="center", fs=7.5)
@@ -397,7 +392,7 @@ def lifecycle(ax, x0, y0, title, rows, cols, events, notes=()):
 
 
 def fig_kloop_packets():
-    fig, ax = canvas(16, 12.6, (-0.5, 23), (-3.4, 27.0), invert=True)
+    fig, ax = canvas(16, 9.4, (-0.5, 23), (-3.4, 18.6), invert=True)
     box(ax, 0, -3.3, 1.2, 0.6, "L", fc="#9ecae1", fs=7)
     text(ax, 1.4, -3.0, "buffer_load from global into VGPR staging (h_stage / s_stage)", fs=7.5)
     box(ax, 9.6, -3.3, 1.2, 0.6, "W", fc="#a1d99b", fs=7)
@@ -415,26 +410,16 @@ def fig_kloop_packets():
               ["scale_a: stage s < 3 loads the A scales of stage s+1's M slices (block k), stage 3 those of block k+1 stage 0.",
                "Stage s computes 4 pairs (M slice 2s + i%2, gate or up) x 8 MFMA. A packet is written to LDS in the stage after",
                "the one that read its K block k copy, and loaded one stage before that ('pf1' = prefetch distance 1 stage)."])
-    cols2 = ["k: st 0", "k: st 1", "k+1: st 0", "k+1: st 1"]
-    ev = [(0, 0, "L", "-> s_stage[0]"), (0, 1, "W", ""), (0, 2, "R", "M0,M1"), (1, 1, "L", "-> s_stage[1]"), (1, 2, "W", ""),
-          (1, 3, "R", "M2,M3")]
-    for q in range(4):
-        ev += [(2 + q, 0, "L", f"-> h_stage[{q}]"), (2 + q, 1, "W", ""), (2 + q, 2, "R", "held")]
-    lifecycle(ax, 0, 10.2, "(b) GateUp bm128 (block with <= 128 routes): 2 stages per K block, A packets 0-1 only",
-              ["A pkt 0 (rows 0-63)", "A pkt 1 (rows 64-127)"] + [f"B pkt {q}" for q in range(4)], cols2, ev,
-              ["The four B packets of K block k+1 are loaded together in stage 0 (h_stage has 4 slots) and written in stage 1;",
-               "each wave computes M slices 0-3 only; rows 128-255 are neither loaded, multiplied nor written."])
     ev = []
     for q in range(4):
         ev += [(q, q, "L", f"-> s_stage[{q}]"), (q, q + 1 if q < 3 else 4, "W", ""), (q, 4 + q, "R", f"N{2 * q},N{2 * q + 1}")]
     for p, (lc, slot, wc) in enumerate([(0, 0, 1), (1, 1, 2), (2, 0, 3), (2, 1, 3)]):
         ev += [(4 + p, lc, "L", f"-> h_stage[{slot}]"), (4 + p, wc, "W", ""), (4 + p, 4, "R", "held")]
-    lifecycle(ax, 0, 18.4, "(c) BM256 Down: the same schedule with the roles swapped (B streamed, A held)",
+    lifecycle(ax, 0, 10.2, "(b) BM256 Down: the same schedule with the roles swapped (B streamed, A held)",
               [f"B pkt {q} (N slices {2 * q},{2 * q + 1})" for q in range(4)] + [f"A pkt {p} (rows {64 * p}-{64 * p + 63})" for p in range(4)],
               cols4, ev,
               ["scale_a: stage 0 loads the A scales of all held M slices of block k+1 into the other parity half of scale_a[8];",
                "the K loop is unrolled by two K blocks so that this parity is a compile-time constant.",
-               "bm128 Down: only A packets 0 and 1 (loaded in stages 0, 1; written in stages 1, 2); 2 of the 4 pairs per stage.",
                "Last K block: k+1 is clamped to KB-1 (re-fetch) so every iteration runs the same code."])
     save(fig, "kloop_packets.png")
 
@@ -579,53 +564,115 @@ def fig_epilogues():
         "   -> global_store_dword instead of the atomic",
         "s_waitcnt vmcnt(0) first: LLVM does not count asm atomics",
     ], 0.62, fs=7.8)
-    text(ax, 0, yb + 16 * rh + 1.0, "pair task Down: 16 rows x 16 dwords per group pair (pitch 18), atomic i: lanes 16 g .. +15 "
-         "-> row 4i + g, 4 rows x 64 B", fs=7.8)
     save(fig, "epilogues.png")
 
 
 def fig_bm128():
-    fig, ax = canvas(16, 7.2, (-8, 430), (-50, 275), invert=True)
-    box(ax, -6, -40, 96, 26, "workgroup task (b, n)", fc=G_C, fs=8)
-    arrow(ax, (42, -14), (42, -2))
-    box(ax, -6, -2, 96, 30, "probe = sorted_ids[256 b + 128]\n(one uniform buffer load)", fc=S_C, fs=8)
-    arrow(ax, (20, 28), (20, 52))
-    arrow(ax, (64, 28), (64, 52))
-    text(ax, 14, 40, "route", ha="right", fs=8)
-    text(ax, 70, 40, "padding", fs=8)
-    box(ax, -6, 52, 50, 46, "big_body()\nBM256 pipeline\n+ asm '; bm256 task'", fc="#c9e7c3", fs=7.5)
-    box(ax, 46, 52, 44, 46, "big_body(128)\n128-row pipeline\n+ asm '; bm128 task'", fc="#fde3c8", fs=7.5)
-    lines(ax, -6, 115, ["routes are a prefix of", "the block: no route at", "row 128 -> at most 128",
-                        "", "distinct last asm lines:", "SimplifyCFG must not", "sink the two pipelines'", "common tail (atomic base",
-                        "phi -> memory fault)"], 13, fs=7.5)
-    x0 = 110
-    text(ax, x0 + 64, -30, "GateUp tile (bm128)", ha="center", fs=9, weight="bold")
-    for rb in range(16):
-        wm = rb % 2
-        j = (rb // 4) * 2 + (rb % 4) // 2
-        for cb in range(4):
-            w = 4 * wm + cb
-            if rb < 8:
-                box(ax, x0 + cb * 32, rb * 16, 32, 16, f"w{w} M{j}", fc=WAVE[w], fs=6.5, lw=0.4)
+    fig, ax = canvas(16.5, 7.9, (-8, 476), (-50, 304), invert=True)
+    box(ax, 10, -40, 96, 24, "workgroup task (b, n)", fc=G_C, fs=8)
+    arrow(ax, (58, -16), (58, -4))
+    box(ax, 10, -4, 96, 28, "probe = sorted_ids[256 b + 128]\n(one uniform buffer load)", fc=S_C, fs=8)
+    arrow(ax, (28, 24), (28, 46))
+    arrow(ax, (86, 24), (86, 46))
+    text(ax, 23, 35, "route", ha="right", fs=8)
+    text(ax, 91, 35, "padding", fs=8)
+    box(ax, -6, 46, 56, 40, "run_task()\nBM256 pipeline\n'; bm256 task'", fc="#c9e7c3", fs=7.5)
+    box(ax, 56, 46, 66, 40, "bm128_task(ctx)\nBM128 pipeline\n'; bm128 task'", fc="#fde3c8", fs=7.5)
+    arrow(ax, (89, 86), (89, 100))
+    box(ax, 52, 100, 74, 34, "expert_ids[b - 1]\n== expert_ids[b] ?  (b > 0)", fc=S_C, fs=7.5)
+    arrow(ax, (66, 134), (30, 154))
+    arrow(ax, (112, 134), (112, 154))
+    text(ax, 42, 143, "no", ha="right", fs=8)
+    text(ax, 116, 144, "yes", fs=8)
+    box(ax, -6, 154, 66, 46, "expert's only block\nS = ceil(rows used / 16)\nB loads non-temporal", fc="#fde3c8", fs=7.3)
+    box(ax, 64, 154, 66, 46, "continues its expert\nS = 8 (rows 0-127)\nB loads default policy", fc="#f9c58d", fs=7.3)
+    lines(ax, -6, 216, ["routes are a prefix of the block:", "no route at row 128 -> at most 128",
+                        "", "only block: nobody else reads its", "weights, the task follows the routes",
+                        "last block of a larger expert: its BM256", "tasks read the same weights; cached",
+                        "loads at their pace fetch them once"], 11.5, fs=7.2)
+
+    x0 = 172
+    text(ax, x0 + 64, -34, "BM128 GateUp task: MFMA tiles (drawn: S = 3)", ha="center", fs=8.5, weight="bold")
+    text(ax, x0 + 64, -17, "128 output columns: 8 x 16 gate rows of W1 (+ their up rows)", ha="center", fs=6.5)
+    for sl in range(8):
+        text(ax, x0 - 3, sl * 16 + 8, f"slice {sl}", ha="right", fs=6.3)
+        for c in range(8):
+            w = c // 2
+            if sl < 3:
+                box(ax, x0 + c * 16, sl * 16, 16, 16, f"w{w}", fc=WAVE[w], fs=6.3, lw=0.4)
             else:
-                box(ax, x0 + cb * 32, rb * 16, 32, 16, "", fc="#eeeeee", lw=0.3, hatch="..")
-    box(ax, x0 + 8, 168, 112, 50, "rows 128-255:\nno A load, no MFMA,\nnot written (Down never\nreads them)", fc="white", fs=7.5)
-    text(ax, x0, 268, "2 stages / K block; M slices 0-3 per wave", fs=7.5)
-    x1 = 270
-    text(ax, x1 + 64, -30, "Down tile (bm128)", ha="center", fs=9, weight="bold")
-    for rb in range(16):
-        wm, j = rb % 4, rb // 4
-        for wn in range(2):
-            w = 2 * wm + wn
-            if rb < 8:
-                box(ax, x1 + wn * 64, rb * 16, 64, 16, f"w{w} M{j}", fc=WAVE[w], fs=6.5, lw=0.4)
-            else:
-                box(ax, x1 + wn * 64, rb * 16, 64, 16, "", fc="#eeeeee", lw=0.3, hatch="..")
-    text(ax, x1 + 132, 4, "(256 columns drawn", fs=7)
-    text(ax, x1 + 132, 14, " at half width)", fs=7)
-    box(ax, x1 + 8, 168, 112, 50, "rows 128-255:\nA packets 2, 3 not loaded,\npairs of M slices 2, 3\nskipped", fc="white", fs=7.5)
-    text(ax, x1, 268, "A pkts 0-1 held; 2 pairs per stage; 4 stages", fs=7.5)
+                box(ax, x0 + c * 16, sl * 16, 16, 16, "", fc="#eeeeee", lw=0.3, hatch="..")
+    lines(ax, x0 - 20, 142, [
+        "a compute wave owns 4 weight groups", "(GateUp: 2 x 16 gate rows + their up rows;",
+        "Down: 64 of the N tile's 256 rows) and", "computes every slice of the task:",
+        "4 x S accumulators (S = 8: 128 VGPRs)"], 12.5, fs=7.3)
+
+    x1 = 322
+    text(ax, x1 + 74, -34, "the 8 waves of the workgroup", ha="center", fs=8.5, weight="bold")
+    box(ax, x1, -12, 46, 30, "W (global)\nN tile of the\nexpert", fc=B_C, fs=7)
+    box(ax, x1, 92, 46, 30, "A (global)\nrows of the\nS slices + scales", fc=A_C, fs=7)
+    box(ax, x1 + 70, -18, 82, 56, "waves 0-3: compute\nB -> VGPRs (16 B / lane,\none K block ahead)\nMFMA + dequant\nepilogue", fc=M_C, fs=7)
+    box(ax, x1 + 70, 84, 82, 46, "waves 4-7: feed A\n8 threads per row,\n32 rows per load,\ntwo K blocks ahead", fc="#e3d6f2", fs=7)
+    box(ax, x1 + 70, 46, 82, 30, "LDS: A tile 0 | A tile 1 | scales\n(the K blocks alternate the tiles)", fc=A_C, fs=6.8)
+    arrow(ax, (x1 + 46, 3), (x1 + 70, 3))
+    arrow(ax, (x1 + 46, 107), (x1 + 70, 107))
+    arrow(ax, (x1 + 111, 84), (x1 + 111, 76))
+    arrow(ax, (x1 + 111, 46), (x1 + 111, 38))
+    text(ax, x1 + 114, 80, "ds_write", fs=6.5)
+    text(ax, x1 + 114, 42, "ds_read_b128, one slice at a time", fs=6.5)
+    lines(ax, x1 - 4, 148, [
+        "one barrier per K block: the feed waves have written", "the next block's tile, the compute waves have read",
+        "this block's. B needs no LDS and no barrier.", "The feed waves end after the K loop."], 12.5, fs=7.3)
+    lines(ax, 150, 224, [
+        "S: 16-row slices of the task, 1 to 8; one K loop (compute and feed) and one epilogue per S, and one more for the blocks that",
+        "continue an expert. Rows from 16 S on: no A load, no MFMA, not written (Down, on the same sort table, never reads them).",
+        "8 computing waves would each need the A slices and run their own loop: that measured 8-11% slower in the MiMo-shape GateUp",
+        "on tasks of one or two slices. Without the A staging registers 8 slices x 4 weight groups fit a compute wave's 256 VGPRs.",
+    ], 13.5, fs=7.6)
     save(fig, "bm128.png")
+
+
+def fig_bm128_kblock():
+    fig, ax = canvas(16, 6.9, (-30, 198), (-3.2, 19.6), invert=True)
+    text(ax, -30, -2.4, "BM128 pipeline, K block k (drawn: S = 2 slices, t = LDS A tile of k); time runs right, not to scale",
+         fs=9.5, weight="bold")
+    rows = ["B loads", "LDS read", "MFMA", "FMA", "A loads", "LDS write", "sync"]
+    who = ["waves 0-3", "waves 0-3", "waves 0-3", "waves 0-3", "waves 4-7", "waves 4-7", "all 8"]
+    for i, name in enumerate(rows):
+        text(ax, -1.5, i * 1.9 + 0.55, name, ha="right", fs=8)
+        text(ax, -1.5, i * 1.9 + 1.25, who[i], ha="right", fs=6.3, color="#666666")
+        ax.plot([-30, 186], [i * 1.9 + 1.75, i * 1.9 + 1.75], color="#dddddd" if i != 3 else "#888888", lw=0.6, zorder=0)
+    x0, w = 24, 76
+    box(ax, 0, 0.1, 22, 1.5, "B(k+1): 8 loads\n(4 groups x 2)", fc=B_C, fs=6.8)
+    box(ax, 0, 2.0, 22, 1.5, "A(k) slice 0\n+ scale", fc=A_C, fs=6.8)
+    for sl in range(2):
+        x = x0 + sl * w
+        for pair, name in enumerate(("pair 0 (gate)", "pair 1 (up)")):
+            xp = x + pair * (w / 2)
+            box(ax, xp, 3.9, w / 2 - 1, 1.5, f"slice {sl}, {name}\n2 chains x 4 K32 steps", fc=M_C, fs=6.6)
+            if pair:
+                prev = f"slice {sl}, pair 0"
+            else:
+                prev = f"slice {sl - 1}, pair 1" if sl else "last pair of block k-1"
+            box(ax, xp, 5.8, w / 2 - 1, 1.5, f"acc[{prev}]\n+= partial * (sa * sb)", fc=C_C, fs=6.4)
+        if sl < 1:
+            box(ax, x, 2.0, 20, 1.5, f"A(k) slice {sl + 1}\n+ scale", fc=A_C, fs=6.8)
+    box(ax, 0, 7.7, 26, 1.5, "A(k+2) rows + scale\n-> staging VGPRs", fc=A_C, fs=6.8)
+    box(ax, 28, 9.6, 30, 1.5, "A(k+1) + scale ->\nLDS tile 1 - t", fc=A_C, fs=6.8)
+    xe = x0 + 2 * w + 1
+    box(ax, xe, 11.5, 14, 1.5, "lgkmcnt(0)\ns_barrier", fc=G_C, fs=6.8)
+    ax.plot([xe, xe], [0, 13.2], color="red", lw=1.2, ls="--", zorder=5)
+    text(ax, 62, 10.35, "then the feed waves wait at the barrier", fs=6.8, color="#666666")
+    lines(ax, -30, 14.6, [
+        "Compute waves: B(k) arrived while K block k-1 ran; a wave never waits for the load it has just issued. The two chains of a pair "
+        "alternate; the pair before retires under them.",
+        "Feed waves: A(k+1), loaded during K block k-1, goes into the tile the compute waves do not read in block k; A(k+2) is loaded "
+        "into the staging slot it leaves.",
+        "The barrier separates the reads of tile t (this block) from its rewrite with A(k+2) (next block). After the last K block the "
+        "feed waves end; the last pair retires, then the epilogue.",
+        "Per element the operations and their order are the BM256 pipeline's: the GateUp bytes are the same.",
+    ], 1.05, fs=7.6)
+    save(fig, "bm128_kblock.png")
 
 
 def fig_xcd_bm256():
@@ -651,220 +698,9 @@ def fig_xcd_bm256():
     save(fig, "xcd_bm256.png")
 
 
-def fig_merged_tasks():
-    fig, ax = canvas(16, 10.6, (-3.5, 33), (-6.8, 16.6), invert=True)
-    text(ax, -3.5, -6.3, "merged task list: example with valid_blocks = 6, n_tiles = 16 (8 pairs), sort capacity 8 blocks",
-         fs=9.5, weight="bold")
-    big = [True, False, True, False, False, True]
-    for b, flag in enumerate(big):
-        box(ax, b * 2.2, -5.3, 2.0, 0.9, f"b{b}: " + ("big" if flag else "small"), fc="#c6dbef" if flag else "#fdd0a2", fs=8)
-    text(ax, 13.6, -4.85, "big = route at row 128 (one BM256 task per N tile), small = one pair task per 2 N tiles", fs=8)
-    lines(ax, 0, -3.9, [
-        "big_tasks = 3 x 16 = 48 -> big_chunk = ceil(48/8) = 6 slots per XCD;  small_tasks = 3 x 8 = 24 -> small_chunk = 3",
-        "pid = 8 slot + xcd.  slot < big_chunk: big index = xcd*big_chunk + slot -> rank = index // 16 (-> block), "
-        "tile = index % 16",
-        "  else: small index = xcd*small_chunk + (slot - big_chunk) -> rank = index // 8 (-> block), pair = index % 8",
-        "grid = 8 (ceil(16 * 8 / 8) + 1) = 136; slots >= ceil(16 * valid_blocks / 8) + 1 = 13 exit before the scan",
-    ], 0.62, fs=8)
-    bigs, smalls = [0, 2, 5], [1, 3, 4]
-    w, h = 3.6, 0.95
-    for x in range(8):
-        text(ax, x * w + w / 2, -0.45, f"XCD {x}", ha="center", fs=8.5, weight="bold")
-    big_c = ["#c6dbef", "#9ecae1", "#6baed6"]
-    small_c = ["#fdd0a2", "#fdae6b", "#fd8d3c"]
-    for slot in range(17):
-        text(ax, -0.2, slot * h + h / 2, f"slot {slot}", ha="right", fs=7.5)
-        for x in range(8):
-            yy = slot * h
-            if slot < 6:
-                rank, tile = divmod(6 * x + slot, 16)
-                box(ax, x * w, yy, w, h, f"BM256 b{bigs[rank]} n{tile}", fc=big_c[rank], fs=7)
-            elif slot < 9:
-                rank, pair = divmod(3 * x + slot - 6, 8)
-                box(ax, x * w, yy, w, h, f"pair b{smalls[rank]} p{pair} (n{2 * pair},{2 * pair + 1})", fc=small_c[rank], fs=6.6)
-            elif slot < 13:
-                box(ax, x * w, yy, w, h, "scan, no task", fc="#eeeeee", fs=7, tc="#666666")
-            else:
-                box(ax, x * w, yy, w, h, "exit (no scan)", fc="white", fs=7, tc="#999999", ls=":")
-    save(fig, "merged_tasks.png")
-
-
-def fig_merged_scan():
-    fig, ax = canvas(16, 8.0, (-1, 33), (-1.6, 16.0), invert=True)
-    text(ax, -1, -1.1, "(a) the scan inside every in-range workgroup (512 threads, up to 2048 sort blocks)", fs=9.5, weight="bold")
-    steps = [
-        ("1  probe", "thread t: blocks 4t .. 4t+3\nflag = block < valid_blocks and\nsorted_ids[256 blk + 128] is a route\n"
-                     "count = number of flags (0..4)"),
-        ("2  wave prefix", "for bit in 0..2:\n  m = ballot(count bit set)\n  below += mbcnt(m) << bit\n  total += popcount(m) << bit"),
-        ("3  workgroup", "lane 0: LDS[wave] = total; barrier\nbig_before = totals of lower waves\n+ below\n"
-                         "big_count = sum of all totals"),
-        ("4  my task", "big_chunk, small_chunk, slot, xcd\n-> big?, index, rank, tile / pair\n(formulas of the task-list figure)"),
-        ("5  find block", "thread whose block i satisfies\nbig: flag and #bigs before = rank\nsmall: !flag and #smalls before = rank\n"
-                          "-> LDS[8] = block; barrier"),
-        ("6  run", "block = readfirstlane(LDS[8]);\nbarrier (all scan words read)\nbig: BM256 body (b, tile)\nsmall: pair body (b, pair)"),
-    ]
-    for i, (title, body) in enumerate(steps):
-        x = (i % 3) * 10.8
-        y = (i // 3) * 3.9
-        box(ax, x, y, 10.0, 0.7, title, fc=S_C, fs=8.5, weight="bold")
-        box(ax, x, y + 0.7, 10.0, 2.6, body, fc="white", fs=8)
-        if i % 3 < 2:
-            arrow(ax, (x + 10.0, y + 2.0), (x + 10.8, y + 2.0), ms=8)
-    arrow(ax, (26.6, 3.3), (5.0, 3.9), rad=0.03, ms=8)
-    y0 = 8.6
-    text(ax, -1, y0 - 0.7, "(b) worked example (blocks of the task-list figure, all in wave 0)", fs=9.5, weight="bold")
-    header = ["thread", "blocks", "flags (1 = big)", "count", "below"]
-    widths = [3.0, 6.0, 7.0, 3.0, 3.0]
-    rows = [["t0", "b0 b1 b2 b3", "1 0 1 0", "2", "0"], ["t1", "b4 b5 b6 b7", "0 1 - -   (b6, b7 >= valid)", "1", "2"],
-            ["t2 ..", "b8 ..", "- (not probed)", "0", "3"]]
-    xs = [0]
-    for wdt in widths[:-1]:
-        xs.append(xs[-1] + wdt)
-    for c, (label, wdt) in enumerate(zip(header, widths)):
-        box(ax, xs[c], y0, wdt, 0.7, label, fc=G_C, fs=8, weight="bold")
-    for r, row in enumerate(rows):
-        for c, (cell, wdt) in enumerate(zip(row, widths)):
-            box(ax, xs[c], y0 + 0.7 * (r + 1), wdt, 0.7, cell, fc="white", fs=8)
-    lines(ax, 0, y0 + 3.6, [
-        "wave 0 total = 3, other waves 0  ->  big_count = 3, small = 6 - 3 = 3, big_chunk = 6, small_chunk = 3",
-        "pid 21: xcd 5, slot 2 < 6 -> big index 5*6 + 2 = 32 -> rank 2, tile 0 -> t1, i = 1 (b5: 2 bigs before) -> BM256 (b5, n0)",
-        "pid 59: xcd 3, slot 7 >= 6 -> small index 3*3 + 1 = 10 -> rank 1, pair 2 -> t0, i = 3 (b3: 3 - 2 = 1 small before)"
-        " -> pair (b3, n4, n5)",
-        "pid 75: xcd 3, slot 9 -> slot - big_chunk = 3 >= small_chunk -> inactive (scanned, no task)",
-        "pid 120: slot 15 >= 13 -> skips the scan (in_range is false)",
-    ], 0.75, fs=8)
-    save(fig, "merged_scan.png")
-
-
-def fig_pair_task():
-    fig, ax = canvas(16, 11.8, (-30, 545), (-48, 338), invert=True)
-    S = 5
-    text(ax, -30, -40, "(a) GateUp pair task: one block with <= 128 routes (example: used rows 70 -> S = 5 slices) x N tiles "
-         "2p and 2p+1", fs=9.5, weight="bold")
-    for half in range(2):
-        x0 = half * 132
-        title = "N tile 2p  (half 0: waves 0-3)" if half == 0 else "N tile 2p+1  (half 1: waves 4-7)"
-        text(ax, x0 + 64, -24, title, ha="center", fs=8.5, weight="bold")
-        for tw in range(4):
-            w = 4 * half + tw
-            box(ax, x0 + 32 * tw, 0, 32, S * 16, f"w{w}\ncols\n{32 * tw}-{32 * tw + 31}", fc=WAVE[w], fs=7, lw=0.5)
-            text(ax, x0 + 32 * tw + 16, -9, f"G{2 * tw},G{2 * tw + 1}", ha="center", fs=6)
-            text(ax, x0 + 32 * tw + 16, -3, f"U{2 * tw},U{2 * tw + 1}", ha="center", fs=6)
-        box(ax, x0, S * 16, 128, 128 - S * 16, "rows >= 16 S:\nno MFMA, not written\n(A copies of these rows\nare OOB loads: no traffic)",
-            fc="#eeeeee", hatch="..", fs=7, tbg="white")
-        for s in range(S + 1):
-            ax.plot([x0, x0 + 128], [16 * s] * 2, color="#555555", lw=0.5, ls=":")
-    for s in range(S):
-        text(ax, -2, 16 * s + 8, f"slice {s}", ha="right", fs=7)
-    y1 = 140
-    text(ax, -30, y1, "(b) Down pair task: the same rows x N tiles 2p, 2p+1 of 256 hidden columns each", fs=9.5, weight="bold")
-    for half in range(2):
-        x0 = half * 132
-        for tw in range(4):
-            w = 4 * half + tw
-            box(ax, x0 + 32 * tw, y1 + 10, 32, 22, f"w{w}: cols\n{64 * tw}-{64 * tw + 63}", fc=WAVE[w], fs=6.5, lw=0.5)
-        text(ax, x0 + 64, y1 + 40, f"N tile 2p{'+1' if half else ''} (256 cols, drawn at half width)", ha="center", fs=7)
-    lines(ax, 0, y1 + 58, [
-        "wave tw of half h owns 4 weight groups (16 rows each) of N tile n = 2p + h:",
-        "  GateUp: g = 0, 1: gate rows n*128 + 32 tw + 16 g;  g = 2, 3: up rows I + n*128 + 32 tw + 16 (g-2)",
-        "  Down:   g = 0..3: W2 rows n*256 + 64 tw + 16 g",
-        "every wave computes all S slices of its columns: accum[s][g] = 16 S VGPR (S = 8: 128)",
-        "",
-        "B: each wave streams its own groups global -> VGPR (no LDS): per K block 4 groups x 2 x buffer_load_dwordx4,",
-        "   voffset 16 lane + 1024 j, soffset 2048 k + group base (row * K), nt; ring of 2 K blocks = 64 VGPR",
-        "A: the rows go through LDS once for both halves: copies c = 0 .. ceil(S/4)-1 of 64 rows, all 512 threads,",
-        "   thread tid: row 64 c + tid // 8, 16 B chunk tid % 8 (same as a BM256 A packet, same swizzle)",
-        "A scale: thread tid loads row tid % 128 of K block k into LDS sa[row]",
-        "W scales: one VGPR, GateUp lane side*KB + k, Down lane k",
-        "",
-        "used rows: valid = route(sorted_ids[256 b + lane]), route(... + 64 + lane); ballot -> highest valid row + 1",
-        "S = ceil(used / 16): one compiled K loop + epilogue per S = 1..8 (if-chain on used rows);",
-        "S >= 7 uses the light register layout (pair K-loop figure)",
-    ], 9.4, fs=8)
-    x1 = 290
-    text(ax, x1, -24, "(c) LDS / registers of a pair task", fs=9, weight="bold")
-    items = [
-        ("LDS A tile [0, 16 KiB): up to 128 rows x 128 B, swizzled", A_C),
-        ("LDS sa: 128 f32 A scales (Down at 16 KiB, GateUp at 32 KiB)", S_C),
-        ("VGPR B ring: 2 K blocks x 4 groups x 2 x 4 dwords = 64", B_C),
-        ("VGPR A staging: copies x 4 dwords per slot, 2 or 1 slots", A_C),
-        ("VGPR accum: S x 4 groups x 4 f32 = 16 S", O_C),
-        ("VGPR partial: 2 or 1 sets x 4 groups x 4 f32", "#fff2cc"),
-        ("ISA: 250 VGPR for GateUp and Down (light layout at S = 8)", "white"),
-    ]
-    for i, (label, fc) in enumerate(items):
-        box(ax, x1, -12 + 18 * i, 245, 15, label, fc=fc, fs=7.5, ha="left")
-    save(fig, "pair_task.png")
-
-
-def fig_pair_kloop():
-    fig, ax = canvas(16, 8.6, (-1, 33), (-1.4, 16.4), invert=True)
-    text(ax, -1, -0.9, "(a) pair task K loop (all 8 waves together; unrolled by the B ring of 2 K blocks)", fs=9.5, weight="bold")
-    seq = [
-        ("issue B(k+1)\n-> ring[(k+1)%2]", B_C, 3.2),
-        ("slice 0: ds_read A\n16 MFMA + retires", C_C, 3.4),
-        ("slice 1 ...", C_C, 2.2),
-        ("slice S-1", C_C, 2.2),
-        ("full: issue\nA(k+2) -> slot k%2", A_C, 3.3),
-        ("lgkmcnt(0)\nbarrier", "#eeeeee", 2.1),
-        ("write A(k+1)\nslot -> LDS tile, sa", "#a1d99b", 3.3),
-        ("lgkmcnt(0)\nbarrier", "#eeeeee", 2.1),
-        ("light: issue\nA(k+2) -> slot 0", A_C, 3.3),
-    ]
-    x = 0
-    for label, fc, wdt in seq:
-        box(ax, x, 0, wdt, 1.5, label, fc=fc, fs=7.2)
-        x += wdt
-    ax.plot([0, 0], [-0.3, 1.8], color="black", lw=1.5)
-    text(ax, 0, 2.1, "compute phase of K block k", fs=8)
-    text(ax, 14.3, 2.1, "memory phase (VMEM, LDS, barriers; no MFMA)", fs=8)
-    rows = [
-        ("B ring buf (k%2)", "B(k): read by the MFMAs of K block k"),
-        ("B ring buf ((k+1)%2)", "B(k+1): in flight while K block k computes (no wait at issue)"),
-        ("A staging", "full (S <= 6): 2 slots, A(k+1) arrived during K block k-1, A(k+2) issued before the barriers"),
-        ("", "light (S >= 7): 1 slot, A(k+2) issued after the slot was written to LDS"),
-        ("LDS A tile", "single buffer: A(k) until the first barrier, A(k+1) after the write"),
-        ("waits", "s_waitcnt lgkmcnt(0) before each barrier: another wave overwrites the tile right after it"),
-        ("prologue", "A(0) -> slot 0, B(0) -> buf 0, (full) A(1) -> slot 1; write A(0); barrier; (light) A(1) -> slot 0"),
-    ]
-    for i, (a, b) in enumerate(rows):
-        text(ax, 0, 2.9 + 0.55 * i, a, fs=8, weight="bold")
-        text(ax, 5.0, 2.9 + 0.55 * i, b, fs=8)
-    y0 = 7.6
-    text(ax, -1, y0 - 0.6, "(b) MFMA order of one slice (16 MFMA = 4 weight groups g x 4 K steps (j, h)) and when partials retire",
-         fs=9.5, weight="bold")
-    full = [(p // 8, (p // 4) % 2, p % 4) for p in range(16)]
-    light = [(j, h, 2 * pr + mb) for j in range(2) for pr in range(2) for h in range(2) for mb in range(2)]
-    full_ret = {p: [(1, p // 4, p % 4)] for p in range(16)}
-    light_ret = {}
-    for g in range(4):
-        last = max(p for p, o in enumerate(light) if o[2] == g)
-        for e in range(4):
-            wp = last + 2 + e
-            light_ret.setdefault(wp % 16, []).append((wp // 16, g, e))
-    cw = 1.95
-    for k, (name, order, ret) in enumerate([("full (S <= 6): two partial sets (slice parity)", full, full_ret),
-                                            ("light (S >= 7): one partial set", light, light_ret)]):
-        yy = y0 + k * 3.7
-        text(ax, 0, yy, name, fs=8.5, weight="bold")
-        for p, (j, h, g) in enumerate(order):
-            box(ax, p * cw, yy + 0.4, cw, 0.8, f"#{p}\nj{j} h{h} g{g}", fc=WAVE[g], fs=6.6, lw=0.4)
-            items = ret.get(p, [])
-            label = "\n".join(f"{'prev ' if d else ''}g{rg}.e{e}" for d, rg, e in items)
-            box(ax, p * cw, yy + 1.2, cw, 1.3, label, fc="#fff2cc" if items else "white", fs=6, lw=0.4)
-        if k == 0:
-            text(ax, 0, yy + 2.9, "row 2: partial elements retired right after that MFMA (acc += P * scale); 'prev' = chain of the "
-                 "previous slice (for slice 0: the previous K block's last slice)", fs=7.3)
-    text(ax, 0, y0 + 3.7 + 2.9, "light: element e of group g retires 2 + e MFMAs after the chain's last step, always before g's next "
-         "chain starts -> one partial set is enough; the next slice's A is read half by half (after #7 and at the slice end)",
-         fs=7.3)
-    save(fig, "pair_kloop.png")
-
-
 def main():
     for make in (fig_dataflow, fig_sort_table, fig_weight_layout, fig_mfma, fig_gateup_tile, fig_gateup_b_lds, fig_lds_layout,
-                 fig_kloop_packets, fig_stagger, fig_down_tile, fig_epilogues, fig_bm128, fig_xcd_bm256, fig_merged_tasks,
-                 fig_merged_scan, fig_pair_task, fig_pair_kloop):
+                 fig_kloop_packets, fig_stagger, fig_down_tile, fig_epilogues, fig_bm128, fig_bm128_kblock, fig_xcd_bm256):
         make()
 
 

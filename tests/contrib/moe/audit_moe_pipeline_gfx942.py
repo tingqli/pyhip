@@ -1,6 +1,9 @@
 """Audit of the gfx942 MoE GateUp (2x4_pf1 wave grid) / Down (4x2_pf1) LDS pipeline on the final ISA.
 
-Checks, per kernel, on the instruction stream LLVM actually emitted:
+Each kernel holds two pipelines, picked per workgroup from the block's row 128 in the sort table: the 256-row LDS
+pipeline (BM256) and the BM128 pipeline of moe_bm128_a8w8_blockscale_gfx942. The BM256 pipeline is audited here,
+as the straight-line stream a workgroup that takes it executes.
+Checks, on the instruction stream LLVM actually emitted:
   - barrier pairing: every wave executes the same number of s_barrier; the group-conditional barriers that
     make waves 4-7 trail waves 0-3 by one barrier (prologue end) and re-pair them (loop exit);
   - LDS slot ordering across the two wave groups: every K-loop read of an A/B packet finds the version it
@@ -10,12 +13,12 @@ Checks, per kernel, on the instruction stream LLVM actually emitted:
   - vmcnt / lgkmcnt coverage, re-simulated in hardware order (VMEM in issue order, DS in order, SMEM out of
     order): no instruction reads or overwrites a VGPR with a load still in flight;
   - VGPR staging lifetimes: global load -> wait -> LDS write, and LDS write -> LDS read leads in epochs.
-An epoch is the interval between two consecutive s_barrier instances of the workgroup. Each kernel also gets
-a swimlane chart of wave group 0 (prolog + K blocks 0 and 1, waits, barriers and the cross-group LDS
+An epoch is the interval between two consecutive s_barrier instances of the workgroup. Each pipeline also gets a
+swimlane chart of wave group 0 (prolog + K blocks 0 and 1, waits, barriers and the cross-group LDS
 dependency each barrier enforces) on a nominal issue-cycle axis.
 
 usage: python audit_moe_pipeline_gfx942.py --dump DIR                 (compile with IR dumps; needs a gfx942 GPU)
-       python audit_moe_pipeline_gfx942.py --isa DIR [--plot OUTDIR]   (analyze DIR/<config>/<kernel>/22_final_isa.s)
+       python audit_moe_pipeline_gfx942.py --isa DIR [--plot OUTDIR]   (analyze DIR/<kernel>/<kernel>_kernel_0/22_final_isa.s)
 """
 
 import argparse
@@ -28,9 +31,10 @@ from dataclasses import dataclass, field
 
 # Shapes of the MiMo EP8 rank (tokens do not affect code generation).
 T, I, H, TOPK, E = 1024, 2048, 4096, 8, 32
+# pipeline: its `; <pipeline> task` marker ends it in the ISA; rows it computes; stages: barrier pairs per K block.
 CONFIGS = {
-    "gateup_2x4_pf1": dict(kernel="gateup", layout="2x4_pf1", kb=H // 128),
-    "down_4x2_pf1": dict(kernel="down", layout="4x2_pf1", kb=I // 128),
+    "gateup_2x4_pf1": dict(kernel="gateup", layout="2x4_pf1", kb=H // 128, pipeline="bm256", rows=256, stages=4),
+    "down_4x2_pf1": dict(kernel="down", layout="4x2_pf1", kb=I // 128, pipeline="bm256", rows=256, stages=4),
 }
 PACKET_BYTES, B_BASE_BYTES = 8192, 32768
 EPILOGUE = 10**6
@@ -146,9 +150,12 @@ def make_instr(line, text):
 
 
 def parse_isa(path):
-    """Instructions of the kernel body and the positions of its .LBB labels."""
-    instrs, labels, started = [], {}, False
+    """Instructions of the kernel body, the positions of its .LBB labels and of the `; <pipeline> task` markers."""
+    instrs, labels, markers, started = [], {}, {}, False
     for number, raw in enumerate(open(path), 1):
+        marker = re.match(r"\s*; (bm256|bm128) task\s*$", raw)
+        if marker:
+            markers[marker.group(1)] = len(instrs)
         text = raw.split(";")[0].strip()
         if not text:
             continue
@@ -164,7 +171,32 @@ def parse_isa(path):
         instrs.append(make_instr(number, text))
         if instrs[-1].mnem == "s_endpgm":
             break
-    return instrs, labels
+    return instrs, labels, markers
+
+
+def select_pipeline(instrs, labels, markers, pipeline):
+    """Instructions and labels of the workgroups that run `pipeline`.
+
+    The ISA is: common entry with the dispatch branch (on the block's row 128), then the pipelines, each ending in
+    its marker, then the exit. The dispatch branch skips to the label that starts its pipeline; the first pipeline
+    in the ISA follows it.
+    """
+    order = sorted(markers.values())
+    first_mfma = next(i for i, ins in enumerate(instrs) if ins.kind == "mfma")
+    # Dispatch branch -> (its target, the marker of the pipeline that starts there).
+    dispatch = {}
+    for i, ins in enumerate(instrs[:first_mfma]):
+        target = labels.get(ins.ops[0]) if ins.kind == "branch" and ins.ops else None
+        if target is not None and order[0] <= target < order[-1]:
+            dispatch[i] = (target, min(m for m in order if m > target))
+    end = markers[pipeline]
+    if end == order[0]:
+        taken, begin = max(dispatch) + 1, max(dispatch) + 1
+    else:
+        taken, begin = next((i, target) for i, (target, marker) in dispatch.items() if marker == end)
+    keep = [i for i in range(taken) if i not in dispatch] + [*range(begin, end), *range(order[-1], len(instrs))]
+    index = {old: new for new, old in enumerate(keep)}
+    return [instrs[i] for i in keep], {name: index[pos] for name, pos in labels.items() if pos in index}
 
 
 def find_k_loop(instrs, labels):
@@ -355,16 +387,18 @@ def consumers(events):
     return result
 
 
-def stage_table(rep, events, cons):
-    """Per loop-body barrier interval of one steady-state iteration (wave group 0)."""
+def stage_table(rep, events, cons, stages):
+    """Per loop-body barrier interval of one steady-state iteration (wave group 0); `stages` per K block."""
     segs = body_segments(events, 1)
+    per_block = 2 * stages
     rep.out(" seg | phase       | ds_write      | ds_read            | buffer_load (next K block)  | vm waits (retired) | lgkm waits | MFMA | VALU")
     for s in sorted(segs):
         evs = [e for e in segs[s] if e.instr.kind != "barrier"]
-        # Interval 16 is the loop-counter tail, which shares its epoch with the next iteration's interval 0.
-        if not evs or s >= 16:
+        # The interval after both K blocks is the loop-counter tail, which shares its epoch with the next
+        # iteration's interval 0.
+        if not evs or s >= 2 * per_block:
             continue
-        parity, stage, phase = s // 8, s % 8 // 2, "mem" if s % 2 == 0 else "mfma"
+        parity, stage, phase = s // per_block, s % per_block // 2, "mem" if s % 2 == 0 else "mfma"
         w = [f"{t}{p}" for t, p in (e.instr.slot() for e in evs if e.instr.kind == "ds_write")]
         r = []
         for e in evs:
@@ -410,14 +444,14 @@ def lifetimes(rep, events, cons):
 
 def analyze(config, isa_path, plot_dir=None, mutate=None):
     cfg = CONFIGS[config]
-    instrs, labels = parse_isa(isa_path)
+    instrs, labels = select_pipeline(*parse_isa(isa_path), cfg["pipeline"])
     head, back = find_k_loop(instrs, labels)
     conds = barrier_conditions(instrs, labels)
     if mutate:
         instrs, labels, conds = mutate(instrs, labels, conds, head, back)
         head, back = find_k_loop(instrs, labels)
     rep = Report(config, os.path.basename(os.path.dirname(isa_path)))
-    rep.out(f"== {config}: {cfg['kernel']} layout={cfg['layout']} KB={cfg['kb']} ({rep.kernel}, {isa_path})")
+    rep.out(f"== {config}: {cfg['kernel']} layout={cfg['layout']} {cfg['rows']}-row LDS pipeline KB={cfg['kb']} ({rep.kernel}, {isa_path})")
     body = instrs[head:back + 1]
     rep.out(f"K loop: ISA lines {instrs[head].line}-{instrs[back].line}, {sum(x.kind == 'barrier' for x in body)} barriers, "
             f"{sum(x.kind == 'mfma' for x in body)} MFMA, {sum(x.kind == 'ds_read' for x in body)} ds_read, "
@@ -444,7 +478,7 @@ def analyze(config, isa_path, plot_dir=None, mutate=None):
     cons = consumers(groups[0])
     lifetimes(rep, groups[0], cons)
     rep.out("steady-state iteration, wave group 0 (G1 runs each interval one barrier later):")
-    stage_table(rep, groups[0], cons)
+    stage_table(rep, groups[0], cons, cfg["stages"])
     rep.out("RESULT: " + ("PASS" if not rep.failures else f"FAIL ({len(rep.failures)})"))
     if plot_dir:
         plot_swimlane(config, cfg, groups, consumers, os.path.join(plot_dir, f"moe_{config}_swimlane.png"))
@@ -520,7 +554,7 @@ def self_test(isa_dir):
     """Each mutation of a real kernel must make the audit fail; the unmutated kernels must pass."""
     ok = True
     for config, cfg in CONFIGS.items():
-        isa = os.path.join(isa_dir, config, f"{cfg['kernel']}_kernel_0", "22_final_isa.s")
+        isa = isa_path(isa_dir, cfg)
         for name, mutate in MUTATIONS.items():
             rep = analyze(config, isa, mutate=mutate)
             ok &= bool(rep.failures)
@@ -528,7 +562,7 @@ def self_test(isa_dir):
             for failure in rep.failures:
                 key = failure.split(":")[0].split(" ")[0]
                 kinds[key] = kinds.get(key, 0) + 1
-            print(f"self-test {config:16s} {name:38s}: {'detected' if rep.failures else 'MISSED'} {kinds}")
+            print(f"self-test {config:22s} {name:38s}: {'detected' if rep.failures else 'MISSED'} {kinds}")
     return ok
 
 
@@ -891,17 +925,20 @@ def plot_swimlane(config, cfg, groups, consumer_fn, path):
     plt.close(fig)
 
 
-def dump_one(config, out_dir):
-    """Compile one config with FlyDSL IR dumps (fresh runtime cache so the compiler really runs)."""
+def isa_path(isa_dir, cfg):
+    return os.path.join(isa_dir, cfg["kernel"], f"{cfg['kernel']}_kernel_0", "22_final_isa.s")
+
+
+def dump_one(kernel, out_dir):
+    """Compile one kernel with FlyDSL IR dumps (fresh runtime cache so the compiler really runs)."""
     os.environ["FLYDSL_DUMP_IR"] = "1"
-    os.environ["FLYDSL_DUMP_DIR"] = os.path.join(out_dir, config)
+    os.environ["FLYDSL_DUMP_DIR"] = os.path.join(out_dir, kernel)
     os.environ["FLYDSL_RUNTIME_CACHE_DIR"] = tempfile.mkdtemp(prefix="moe_audit_cache_")
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import torch
     from aiter import dtypes
 
-    cfg = CONFIGS[config]
-    if cfg["kernel"] == "gateup":
+    if kernel == "gateup":
         from test_gateup_a8w8_blockscale_gfx942 import SORT_BLOCK_M, make_inputs, run_kernel
 
         inputs = make_inputs(T, I, H, TOPK, E, "ep8")
@@ -918,10 +955,10 @@ def dump_one(config, out_dir):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--dump", help="compile every config with IR dumps into this directory")
-    parser.add_argument("--dump-one", nargs=2, metavar=("CONFIG", "DIR"), help=argparse.SUPPRESS)
-    parser.add_argument("--isa", help="directory holding <config>/<kernel>_0/22_final_isa.s")
-    parser.add_argument("--plot", help="write a swimlane PNG per config into this directory")
+    parser.add_argument("--dump", help="compile both kernels with IR dumps into this directory")
+    parser.add_argument("--dump-one", nargs=2, metavar=("KERNEL", "DIR"), help=argparse.SUPPRESS)
+    parser.add_argument("--isa", help="directory holding <kernel>/<kernel>_kernel_0/22_final_isa.s")
+    parser.add_argument("--plot", help="write a swimlane PNG per kernel into this directory")
     parser.add_argument("--report", help="also write the text report to this file")
     parser.add_argument("--self-test", action="store_true", help="check that mutated kernels (lagged waves, dropped waits) fail")
     args = parser.parse_args()
@@ -929,8 +966,8 @@ def main():
         dump_one(*args.dump_one)
         return
     if args.dump:
-        for config in CONFIGS:
-            subprocess.run([sys.executable, os.path.abspath(__file__), "--dump-one", config, args.dump], check=True)
+        for kernel in ("gateup", "down"):
+            subprocess.run([sys.executable, os.path.abspath(__file__), "--dump-one", kernel, args.dump], check=True)
         args.isa = args.isa or args.dump
     if not args.isa:
         parser.error("pass --isa or --dump")
@@ -940,8 +977,7 @@ def main():
         os.makedirs(args.plot, exist_ok=True)
     lines, failed = [], False
     for config, cfg in CONFIGS.items():
-        isa = os.path.join(args.isa, config, f"{cfg['kernel']}_kernel_0", "22_final_isa.s")
-        rep = analyze(config, isa, args.plot)
+        rep = analyze(config, isa_path(args.isa, cfg), args.plot)
         lines += rep.lines + [""]
         failed |= bool(rep.failures)
     text = "\n".join(lines)

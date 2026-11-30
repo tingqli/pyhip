@@ -9,9 +9,9 @@
   - `ep_uniform`：每token一个本地route，每个expert恰好`T/32`行。
   - `ep_random`：每token的本地expert随机，expert负载不均（更接近真实）。
 - Kernel（`src/contrib/flydsl/`）：
-  - `moe_gateup_a8w8_blockscale_gfx942_lds`：2x4的M×N wave排布，global load比写LDS早1个stage（`2x4_pf1`）；A、B都经LDS；排序后的FP8输出；可选`bm128`。`layout="4x2_pf1"`、`pair_blocks`、BF16输出、`xcd_swizzle=False`在`1a4fc73`之后删除（[record §11](record/moe_small_m_gfx942.md)），常驻版本（`persistent`）更早删除，见4.5。下文用到这些选项的数据要在`1a4fc73`或更早的版本复现。
+  - `moe_gateup_a8w8_blockscale_gfx942_lds`：2x4的M×N wave排布，global load比写LDS早1个stage（`2x4_pf1`）；A、B都经LDS；排序后的FP8输出；kernel内按block的第128行选流水线：是route走256行（BM256），否则走BM128流水线（`moe_bm128_a8w8_blockscale_gfx942`，[record §13、§14](record/moe_small_m_gfx942.md)；`bm128`开关在`8bfd22e`之后删除，总是开）。`layout="4x2_pf1"`、`pair_blocks`、BF16输出、`xcd_swizzle=False`在`1a4fc73`之后删除（[record §11](record/moe_small_m_gfx942.md)），常驻版本（`persistent`）更早删除，见4.5。下文用到这些选项的数据要在`1a4fc73`或更早的版本复现。
   - 8x1 wave版本（A直接读进VGPR，B经LDS）已删除：不支持FP8输出，也不比2x4快。下文保留它当时的测量。
-- 测试：`tests/contrib/moe/test_gateup_a8w8_blockscale_gfx942.py`，FP8输出6个shape；`bm128`在`test_down_a8w8_blockscale_gfx942.py`的`test_gateup_down_bm128`里测。
+- 测试：`tests/contrib/moe/test_gateup_a8w8_blockscale_gfx942.py`，FP8输出6个shape；`test_gateup_bm128_equals_bm256`检查BM128流水线写的行与256行流水线逐位相同（7个shape，含各slice数的"ladder"路由）。
 
 ## 2. 测试方法
 

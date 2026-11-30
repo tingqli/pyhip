@@ -15,13 +15,14 @@
 - 对手：aiter `fmoe_fp8_blockscale_g1u1`，gfx942上的1-stage asm，GateUp、SiLU、量化、Down在一个kernel里。输入和`aiter.fused_moe`在gfx942上喂给它的一样：预先量化好的FP8 a1加转置的scale。激活量化两边都不计时。
 - "调优后的asm"：CSV里所有kernel实测最快的那个，tuner也是这样选的。
 - 每个本地expert ≤128行（T ≤ 4K）时BM256 tile一半以上是padding：
-  - aiter入口`fused_moe_a8w8_blockscale_gfx942`默认`bm128=True`：grid与workgroup不变，GateUp/Down在kernel内读每个block的第128行，无route时跑128行流水线（GateUp每K block 2个stage，Down只算两个M slice）。T≤2048相对tuned asm从0.55–0.79×提到0.83–1.03×，ep_uniform T=4096从1.04×到1.28×，见[record §9](record/moe_small_m_gfx942.md)。
-  - `fused_moe_a8w8_blockscale_gfx942_sort`用256行sort表（sort清零out），GateUp/Down各一次launch，kernel内看每个block的第128行：有效（>128个route）的block走BM256 tile，其余走8-wave pair任务（merged），见[record/moe_small_m_gfx942.md](record/moe_small_m_gfx942.md)。原来的4-wave small-M kernel与`big_blocks="bm256"`/`"split"`已删除（record §10）。
-- BM256 GateUp / Down现在只有上面这一种配置。其他编译期选项（另一种wave排布`layout`、`xcd_swizzle=False`、`pair_blocks`、GateUp的BF16输出、Down读未排序的A2、`reduce="kernel"`）在`1a4fc73`之后删除（record §11）。第3节、6.1节里用到它们的数据要在那一版复现。
+  - sort、grid、workgroup到任务的映射都以256行block为单位。GateUp/Down在kernel内读每个block的第128行：是route跑256行流水线（BM256）；是padding（block至多128个route）跑BM128流水线：权重从global直接进寄存器，8个wave里wave 0–3计算（每个4组权重行）、wave 4–7把A搬进LDS。expert唯一的block权重non-temporal、只算有route的16行slice（运行时1..8个）；expert的最后一个block（与该expert的BM256任务读同样的权重）用默认cache策略、算0–127行。没有开关，host不参与。
+  - 相对tuned asm（含sort）：T≤2048为1.18–1.29×（只有128行LDS流水线时0.81–0.99×，只有BM256时0.55–0.79×），T=4096为1.08–1.33×，T≥6144为1.23–1.64×。T≤2048时入口清零整个`out`、Down全用atomic（`ATOMIC_TOKENS`）；调用方让sort清零`out`并传`out_cleared=True`时T≤1024为1.19–1.27×。见[record §13、§14](record/moe_small_m_gfx942.md)，设计见[design_moe_a8w8_blockscale_gfx942.md](design_moe_a8w8_blockscale_gfx942.md) §5。
+  - 这是唯一保留的小block方案。8-wave pair任务的merged kernel（`fused_moe_a8w8_blockscale_gfx942_sort` / `_mixed`）、`bm128`开关、更早的4-wave small-M kernel、128行LDS流水线都已删除（record §10、§12、§14），用到它们的数据要在对应的旧版本复现。与merged、最新aiter的对比见2.4、2.5。
+- GateUp / Down现在只有上面这一种配置。其他编译期选项（另一种wave排布`layout`、`xcd_swizzle=False`、`pair_blocks`、GateUp的BF16输出、Down读未排序的A2、`reduce="kernel"`）在`1a4fc73`之后删除（record §11）。第3节、6.1节里用到它们的数据要在那一版复现。
 
 ## 2. 结果
 
-MI300X，`ep_uniform`，冷权重，queued计时（见5.4），中位数，单位µs。2026-11-03在本机GPU0上测得，测量期间GPU空闲检查全部通过，所有输出通过`check()`。
+2.1–2.3：MI300X，`ep_uniform`，冷权重，queued计时（见5.4），中位数，单位µs。2026-11-03在本机GPU0上测得，测量期间GPU空闲检查全部通过，所有输出通过`check()`。2.4、2.5的测法不同，见各节。
 
 ### 2.1 asm kernel扫描（不含sort）
 
@@ -62,6 +63,95 @@ MI300X，`ep_uniform`，冷权重，queued计时（见5.4），中位数，单�
 - 原因：asm把Down的K（=I）按tile切成8片（x256 kernel）或16片（x128），每片分别用BF16 atomic累加（用仿真推断，误差和偏差都对得上），所以误差大，且每次运行结果都不一样。我们在FP32里累加完整的K，每一路只舍入一次，单路token的结果逐位可复现。
 - 相对中间结果不量化的FP32参考，两边都是约2.3e-2（asm 2.31–2.33e-2，我们2.28e-2），主要来自两边共有的FP8中间量化。
 - asm的`vs_32x256`/`novs_32x256`（非ps）在32K偶尔输出错误：约1/20次，600–9000个元素，空闲GPU上也复现过。调优选中的vs_64x256没有出现过。
+
+### 2.4 与merged kernel对比
+
+merged是`8bfd22e`的`fused_moe_a8w8_blockscale_gfx942_mixed`：GateUp、Down各一次launch，kernel先扫描sort表，按XCD排出BM256任务和8-wave的pair任务（一个pair任务做一个≤128行block的两个N tile，只算有route的16行slice）；sort清零`out`，Down全部atomic。本版删除了它（record §12）。"现在"是本版的缺省路径：T≤2048清零`out`、Down全部atomic，更大的T用single_store。
+
+测法：2026-11-30，现在的代码和`8bfd22e`的merged路径在同一进程里交替跑（`ab_inproc.py`），每个case开始时各版本输出都对参考校验通过，运行前后GPU空闲（GFX 0–1%）。µs是路径（含sort和清零）的中位数；比值是各轮配对比值的中位数，小于1表示现在快；跑两次（第二次反转版本顺序），各给一个比值。
+
+MiMo形状（第1节的形状，T个token都在本卡，GPU 6/4/5和7/1/2，16–40轮）：
+
+| T | ep_uniform：merged / 现在 µs | 现在 / merged | random：merged / 现在 µs | 现在 / merged |
+|---|---|---|---|---|
+| 256 | 212.6 / 211.7 | 0.996–1.010 | 211.1 / 211.5 | 1.002–1.031 |
+| 512 | 215.0 / 213.8 | 0.994–1.025 | 214.8 / 216.5 | 1.008–1.025 |
+| 1024 | 219.6 / 226.7 | 1.023–1.035 | 224.6 / 230.0 | 1.024–1.046 |
+| 2048 | 280.6 / 287.7 | 1.024、1.032 | 282.0 / 290.9 | 1.034、1.037 |
+| 4096 | 372.1 / 379.0 | 1.018、1.012 | 514.1 / 488.7 | 0.954、0.950 |
+| 6144 | 543.9 / 516.9 | 0.945、0.941 | 537.3 / 527.2 | 0.981、0.985 |
+| 8192 | 594.8 / 558.4 | 0.944、0.935 | 643.7 / 703.7 | 1.095、1.117 |
+| 9216 | 744.3 / 769.2 | 1.040、1.045 | 756.9 / 809.0 | 1.074、1.054 |
+| 12288 | 929.6 / 803.1 | 0.865、0.854 | 898.4 / 875.4 | 0.975、0.977 |
+| 16384 | 1082.2 / 1014.8 | 0.936、0.922 | 1105.8 / 1075.9 | 0.971、0.960 |
+| 32768 | 1935.4 / 1805.4 | 0.934、0.936 | 1971.0 / 2001.7 | 1.020、1.015 |
+
+（µs取第一次运行。T≤1024时持续运行有两个功耗档，配对比值不稳定，按档分开比较：µs取快档，比值是两次运行、两个档共四个数的范围。）
+
+- 只有BM256任务的点（ep_uniform 6144/8192/16384/32768）现在快5.5–7.8%，来自single_store；用同样的清零方式（sort清零`out`、Down全部atomic）时是0.984–1.000，两边跑的是同一条BM256流水线。
+- 现在快的：ep_uniform 12288（13.5–14.6%，每个expert一个满block加一个128行的尾block：现在的尾block与同一expert的BM256任务一起跑，merged把它排在所有BM256任务之后），random 4096（4.6–5.0%）。
+- merged快的：random 8192（9.5–11.7%：merged的任务表让各XCD的BM256任务数相等，现在按block连续分给各XCD，任务数不均）；9216（4.0–7.4%：尾block只有9–65行，merged只算有route的slice，现在的尾block算满8个）；2048（2.4–3.7%：pair任务的两个N tile共用一份A）；1024（2.3–4.6%，主要是路径上的清零方式）。
+
+EP8模型形状（GPU 4–7，24轮）：形状取各模型`config.json`的路由专家，EP8时本卡专家数=专家数/8。T是每卡all2all之前的token数：8T个token按路由选专家（random：每个token均匀随机选top-k；balanced：每个专家的route数相同），本卡收到其中有本卡route的token，本卡route数约为T×top-k。
+
+| 模型 | 专家的H | I | 专家数 | top-k |
+|---|---|---|---|---|
+| MiMo-V2.6-Flash | 4096 | 2048 | 256 | 8 |
+| DeepSeek-V4-Flash | 4096 | 2048 | 256 | 6 |
+| Kimi-K3 / K3.1-Pro（latent MoE，`routed_expert_hidden_size`） | 3584 | 3072 | 896 | 16 |
+| Qwen3.8-Flash-Next | 2560 | 640 | 512 | 10 |
+
+DeepSeek-V4-Pro（H=7168）和Qwen3.8-2.4T-A95B（H=8192）的H超过4096（GateUp把所有K block的B scale放在一个VGPR里），两边都不支持。Kimi的激活是`situ`，DeepSeek-V4的SwiGLU带`swiglu_limit`，这里都按SiLU算，比较的是形状上的性能。
+
+现在 / merged（第一次 / 第二次运行）：
+
+| 每卡T：路由 | MiMo-V2.6-Flash | DeepSeek-V4-Flash | Kimi-K3 / K3.1-Pro |
+|---|---|---|---|
+| 1024:random | 1.106 / 1.108 | 0.971 / 0.981 | 0.998 / 1.000 |
+| 2048:random | 0.968 / 0.963 | 0.992 / 0.987 | 1.014 / 1.030 |
+| 3072:random | 0.971 / 0.976 | 0.912 / 0.914 | 0.990 / 0.992 |
+| 4096:random | 1.013 / 1.017 | 0.971 / 0.973 | 0.963 / 0.971 |
+| 1024:balanced | 0.968 / 0.970 | 0.975 / 0.975 | 0.994 / 0.994 |
+| 2048:balanced | 0.967 / 0.965 | 0.897 / 0.889 | 0.982 / 0.974 |
+| 3072:balanced | 0.964 / 0.968 | 0.975 / 0.973 | 0.994 / 0.995 |
+| 4096:balanced | 0.964 / 0.968 | 0.951 / 0.953 | 0.965 / 0.961 |
+
+- 24个点里现在16个点快1.8–11.1%，5个点相差在1.3%以内，merged 3个点快：MiMo 1024 random 10.6–10.8%（与random 8192同一种负载：各XCD的BM256任务数不均），Kimi 2048 random 1.4–3.0%（用同样的清零方式时0.992–0.999，差别在路径的清零方式），MiMo 4096 random 1.3–1.7%。
+- 现在快的主要来源：single_store让MiMo、DeepSeek-V4-Flash的Down段快5–14%（MiMo 1024 random除外，慢2–3%）；尾block多的点（DeepSeek-V4-Flash 2048 balanced快10.3–11.1%，3072 random快8.6–8.8%）。
+- Qwen3.8-Flash-Next只有现在的版本支持：merged的pair任务要求I是256的倍数、I/128是偶数，I=640都不满足。现在与`8bfd22e`的缺省路径（BM256+128行LDS流水线）持平（0.991–1.009）。
+
+### 2.5 与最新aiter的MoE对比
+
+对手是ROCm/aiter main `4960107ee`（2026-11-30）的`aiter.fused_moe`，按SGLang在all2all之后的调用方式（FP8激活、按token排的`a1_scale`、`expert_mask`、`num_local_tokens`），计时含它自己的sort和`a1_scale`转置。形状、token数和测法同2.4的EP8部分（GPU 4–7，24轮，各版本输出都对参考校验通过）。
+
+- aiter的调优表里没有这些形状在EP8下的FP8 block-scale行。用aiter自己的调优工具（`gemm_moe_tune.py`）调了token档8192/16384/32768（`fused_moe`把收到的token数向上取到2的幂查表），再用`AITER_CONFIG_FMOE`指向结果（"aiter调优"）。12行全部选了1-stage asm：MiMo、DeepSeek-V4-Flash、Kimi是`vs_64x256`，Qwen3.8-Flash是32x128的几个变体。
+- 调优工具把CK 2-stage判为无效。强制写进配置后输出正确，但比调优后的1-stage asm慢（MiMo 1024 random：1003、914对838 µs；4096 balanced：3660、3504对2804 µs）。
+- 每个点还把1-stage asm的全部kernel在同样的输入上测了一遍，取输出正确的最快一个：现在/最快asm为0.43–0.80，与对调优后的比值基本相同。
+
+现在 µs / aiter调优 µs（现在/aiter调优，配对比值的中位数）：
+
+| 每卡T：路由 | MiMo-V2.6-Flash | DeepSeek-V4-Flash | Kimi-K3 / K3.1-Pro | Qwen3.8-Flash-Next |
+|---|---|---|---|---|
+| 1024:random | 669 / 845（0.791） | 508 / 755（0.672） | 2098 / 2798（0.751） | 335 / 532（0.629） |
+| 2048:random | 1025 / 1588（0.648） | 863 / 1210（0.715） | 3491 / 4391（0.797） | 373 / 921（0.405） |
+| 3072:random | 1504 / 2192（0.686） | 1191 / 1743（0.681） | 4430 / 6209（0.713） | 537 / 1133（0.474） |
+| 4096:random | 1951 / 2794（0.699） | 1518 / 2196（0.691） | 5655 / 8005（0.706） | 649 / 1422（0.457） |
+| 1024:balanced | 549 / 873（0.627） | 512 / 674（0.761） | 2195 / 2887（0.761） | 337 / 507（0.665） |
+| 2048:balanced | 1000 / 1488（0.673） | 797 / 1251（0.639） | 3445 / 4420（0.780） | 373 / 839（0.444） |
+| 3072:balanced | 1440 / 2227（0.647） | 1196 / 1699（0.704） | 4464 / 6041（0.739） | 538 / 1128（0.476） |
+| 4096:balanced | 1819 / 2814（0.645） | 1442 / 2235（0.645） | 5682 / 8344（0.681） | 600 / 1427（0.421） |
+
+| 模型 | 现在 / aiter调优 | merged / aiter调优 | aiter调优选的kernel | 现在 TFLOPS | aiter调优 TFLOPS |
+|---|---|---|---|---|---|
+| MiMo-V2.6-Flash | 0.63–0.79（快1.26–1.59倍） | 0.65–0.72 | vs_64x256 | 615–907 | 472–588 |
+| DeepSeek-V4-Flash | 0.64–0.76（快1.31–1.56倍） | 0.67–0.79 | vs_64x256 | 604–858 | 414–563 |
+| Kimi-K3 / K3.1-Pro | 0.68–0.80（快1.25–1.47倍） | 0.71–0.80 | vs_64x256 | 493–766 | 375–541 |
+| Qwen3.8-Flash-Next | 0.41–0.67（快1.50–2.47倍） | 不支持 | 32x128的变体 | 299–671 | 189–284 |
+
+- TFLOPS=6×route×I×H/时间。Qwen3.8-Flash差距最大：I=640时aiter只有tile N=128的asm kernel能用。
+- 不调优时（"aiter默认"：查不到调优行，走1-stage asm的默认kernel）比调优后慢最多32%，Kimi最明显（8个点里6个慢24–32%）。这组数来自另一次运行，只作粗略比较。
+- 两边的量化格式相同：FP8权重、128×128 block scale，激活FP8按1×128，Down的输入都是FP8的中间结果。
+- 完整的表见[record §14.9–§14.11](record/moe_small_m_gfx942.md)（14.9、14.10含GateUp/Down分段，14.11含aiter默认和最快asm各自的µs）；原始数据、aiter调优工具的输出和复现命令见[bm128_single/README.md](experiment/moe_small_m_gfx942/bm128_single/README.md)。
 
 ## 3. 优化过程中的主要提升
 
@@ -112,8 +202,8 @@ python -c "import amdsmi"         # 空闲检查用；缺少时：pip install /o
 
 ```bash
 export HIP_VISIBLE_DEVICES=0
-python -m pytest -q tests/contrib/moe/test_gateup_a8w8_blockscale_gfx942.py    # GateUp，6例
-python -m pytest -q tests/contrib/moe/test_down_a8w8_blockscale_gfx942.py      # Down、single_store、bm128、GateUp→Down、aiter入口，44例
+python -m pytest -q tests/contrib/moe/test_gateup_a8w8_blockscale_gfx942.py    # GateUp、小block与BM256逐位比较，14例
+python -m pytest -q tests/contrib/moe/test_down_a8w8_blockscale_gfx942.py      # Down、single_store、GateUp→Down、aiter入口，37例
 python -m pytest -q tests/contrib/moe/test_fmoe_a8w8_blockscale_asm_gfx942.py  # aiter asm，44例
 python -m pytest -q tests/contrib/moe/test_aiter_fused_moe_flydsl_gfx942.py    # 经aiter.fused_moe走FlyDSL，5例（需要带第6节hook的aiter）
 ```

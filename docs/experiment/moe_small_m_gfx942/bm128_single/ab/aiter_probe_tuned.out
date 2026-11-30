@@ -1,0 +1,4 @@
+CASE 1024:random shape=4096,2048,8,256 ep=8 all2all=True tokens=5415 routes=8172
+AB 1024:random {"new": {"pre": 32.4, "gateup": 399.7, "down": 229.3, "total": 661.9, "rounds": [660.2, 660.7, 663.8, 662.0, 660.3, 665.1]}, "aiter": {"pre": 0.0, "gateup": 0.0, "down": 0.0, "total": 837.6, "rounds": [832.0, 838.4, 838.7, 837.0, 841.5, 838.9], "paired_ratio": [1.2639, 1.2602, 1.2744], "median_ratio": {"pre": 0.0, "gateup": 0.0, "down": 0.0, "total": 1.2654}}}
+CASE 4096:balanced shape=4096,2048,8,256 ep=8 all2all=True tokens=21504 routes=32768
+AB 4096:balanced {"new": {"pre": 52.0, "gateup": 1099.7, "down": 643.5, "total": 1791.7, "rounds": [1789.8, 1802.2, 1787.9, 1789.9, 1791.7, 1806.1]}, "aiter": {"pre": 0.0, "gateup": 0.0, "down": 0.0, "total": 2803.9, "rounds": [2820.4, 2825.5, 2797.1, 2790.5, 2786.2, 2803.4], "paired_ratio": [1.5617, 1.5522, 1.5758], "median_ratio": {"pre": 0.0, "gateup": 0.0, "down": 0.0, "total": 1.5649}}}

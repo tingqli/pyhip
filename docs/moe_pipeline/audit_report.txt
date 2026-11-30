@@ -1,9 +1,9 @@
-== gateup_2x4_pf1: gateup layout=2x4_pf1 KB=32 (gateup_kernel_0, /tmp/audit_new/gateup_2x4_pf1/gateup_kernel_0/22_final_isa.s)
-K loop: ISA lines 446-1188, 16 barriers, 256 MFMA, 48 ds_read, 16 ds_write, 32 buffer_load per iteration (2 K blocks)
-group-conditional barriers: line 248 (G1, prologue), line 1191 (G0, loop exit)
+== gateup_2x4_pf1: gateup layout=2x4_pf1 256-row LDS pipeline KB=32 (gateup_kernel_0, /tmp/moe_sw/audit_fin/gateup/gateup_kernel_0/22_final_isa.s)
+K loop: ISA lines 14177-14919, 16 barriers, 256 MFMA, 48 ds_read, 16 ds_write, 32 buffer_load per iteration (2 K blocks)
+group-conditional barriers: line 13980 (G1, prologue), line 14922 (G0, loop exit)
 s_barrier executed per wave: G0 260, G1 260
 K loop entry epoch: G0 1, G1 2 (G1 trails by 1 barrier)
-vmcnt/lgkmcnt re-simulation: 26332 instructions over both groups, 0 VGPR hazards
+vmcnt/lgkmcnt re-simulation: 26372 instructions over both groups, 0 VGPR hazards
 LDS A/B packets: 1536 reads checked against both groups' writes; RAW slack min 0 epochs, WAR slack min 0 epochs
 epilogue LDS: first access in epoch 258, all K-loop LDS ops complete by epoch 256
 VGPR staging (A/B dwordx4 loads, steady state): load->wait 2..2 epochs, load->LDS write 2..2 epochs, 16 loads per iteration
@@ -29,12 +29,12 @@ steady-state iteration, wave group 0 (G1 runs each interval one barrier later):
   15 | b1 s3 mfma |               |                    |                             |                    |            |   32 | 36
 RESULT: PASS
 
-== down_4x2_pf1: down layout=4x2_pf1 KB=16 (down_kernel_0, /tmp/audit_new/down_4x2_pf1/down_kernel_0/22_final_isa.s)
-K loop: ISA lines 410-1117, 16 barriers, 256 MFMA, 48 ds_read, 16 ds_write, 24 buffer_load per iteration (2 K blocks)
-group-conditional barriers: line 252 (G1, prologue), line 1171 (G0, loop exit)
+== down_4x2_pf1: down layout=4x2_pf1 256-row LDS pipeline KB=16 (down_kernel_0, /tmp/moe_sw/audit_fin/down/down_kernel_0/22_final_isa.s)
+K loop: ISA lines 20013-20720, 16 barriers, 256 MFMA, 48 ds_read, 16 ds_write, 24 buffer_load per iteration (2 K blocks)
+group-conditional barriers: line 19856 (G1, prologue), line 20775 (G0, loop exit)
 s_barrier executed per wave: G0 130, G1 130
 K loop entry epoch: G0 1, G1 2 (G1 trails by 1 barrier)
-vmcnt/lgkmcnt re-simulation: 15024 instructions over both groups, 0 VGPR hazards
+vmcnt/lgkmcnt re-simulation: 15062 instructions over both groups, 0 VGPR hazards
 LDS A/B packets: 768 reads checked against both groups' writes; RAW slack min 0 epochs, WAR slack min 0 epochs
 epilogue LDS: first access in epoch 130, all K-loop LDS ops complete by epoch 128
 VGPR staging (A/B dwordx4 loads, steady state): load->wait 2..2 epochs, load->LDS write 2..2 epochs, 16 loads per iteration

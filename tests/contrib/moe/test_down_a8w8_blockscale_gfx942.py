@@ -1,4 +1,4 @@
-"""Correctness and performance of the gfx942 FP8 block-scale MoE Down (GEMM2) FlyDSL kernels."""
+"""Correctness and performance of the gfx942 FP8 block-scale MoE Down (GEMM2) FlyDSL kernel (BM256 / BM128 per block)."""
 
 import argparse
 import statistics
@@ -9,7 +9,9 @@ import torch
 import pyhip
 from aiter import dtypes
 from aiter.ops.shuffle import shuffle_weight
-from test_gateup_a8w8_blockscale_gfx942 import SORT_BLOCK_M, check_fp8_sorted, is_gfx942, make_routes, sort_routes
+from test_gateup_a8w8_blockscale_gfx942 import (
+    LADDER, LADDER_TOKENS, SMALL_M_ROWS, SORT_BLOCK_M, check_fp8_sorted, force_bm256, is_gfx942, make_routes, sort_routes,
+)
 from test_gateup_a8w8_blockscale_gfx942 import make_inputs as make_gateup_inputs
 from test_gateup_a8w8_blockscale_gfx942 import run_kernel as run_gateup
 
@@ -140,14 +142,11 @@ def check(out, expected, routed, magnitude):
         (4096, 256, 128, 8, 32, "balanced", 1),
         (1024, 4096, 2048, 8, 32, "ep_uniform", 3),
         (2048, 4096, 2048, 8, 32, "ep8", 0),
+        (LADDER_TOKENS, 256, 384, 4, len(LADDER), "ladder", 1),
     ],
 )
-@pytest.mark.parametrize(
-    "config",
-    [dict(), dict(single_store=True), dict(bm128=True), dict(single_store=True, bm128=True)],
-    ids=["atomic", "single", "bm128", "single-bm128"],
-)
-def test_down(tokens, hidden_dim, inter_dim, topk, experts, routing, extra_blocks, config):
+@pytest.mark.parametrize("single_store", [False, True], ids=["atomic", "single"])
+def test_down(tokens, hidden_dim, inter_dim, topk, experts, routing, extra_blocks, single_store):
     if not is_gfx942():
         pytest.skip("gfx942 kernel")
     inputs = make_inputs(tokens, hidden_dim, inter_dim, topk, experts, routing, extra_blocks=extra_blocks)
@@ -155,9 +154,36 @@ def test_down(tokens, hidden_dim, inter_dim, topk, experts, routing, extra_block
     out = torch.empty((tokens, hidden_dim), device="cuda", dtype=torch.bfloat16)
     for _ in range(2):
         out.fill_(float("nan"))
-        run_kernel(inputs, out, **config)
+        run_kernel(inputs, out, single_store=single_store)
         torch.cuda.synchronize()
         check(out, expected, routed, magnitude)
+
+
+@pytest.mark.parametrize("hidden_dim,inter_dim", [(256, 256), (512, 384), (256, 128)], ids=["KB2", "KB3", "KB1"])
+@pytest.mark.parametrize("single_store", [False, True], ids=["atomic", "single"])
+def test_down_bm128_equals_bm256(hidden_dim, inter_dim, single_store):
+    """The BM128 pipeline adds the BM256 pipeline's values. Every token has one route, so the output is deterministic:
+    with row 128 of every BM128 block made a route to a zero A2 row (every block then runs BM256; the extra route adds
+    zero) the output is the same bit for bit, for every 16-row slice count with K / 128 even, odd and 1."""
+    if not is_gfx942():
+        pytest.skip("gfx942 kernel")
+    tokens, topk, experts = LADDER_TOKENS, 4, len(LADDER)
+    inputs = make_inputs(tokens, hidden_dim, inter_dim, topk, experts, "ladder", extra_blocks=1)
+    forced, small = force_bm256(inputs)
+    assert small.any()
+    num_valid = int(inputs["num_valid_ids"][0])
+    # The forced routes read A2 rows that hold zeros (padding positions of a2_sorted) with weight 0.
+    assert (inputs["a2_sorted"].view(torch.uint8)[:num_valid].view(-1, SORT_BLOCK_M, inter_dim)[small, SMALL_M_ROWS] == 0).all()
+    outputs = []
+    for sorted_ids in (inputs["sorted_ids"], forced):
+        out = torch.full((tokens, hidden_dim), float("nan"), device="cuda", dtype=torch.bfloat16)
+        run_kernel(dict(inputs, sorted_ids=sorted_ids), out, single_store=single_store)
+        outputs.append(out)
+    torch.cuda.synchronize()
+    assert torch.isfinite(outputs[0].float()).all()
+    assert torch.equal(outputs[0].view(torch.int16), outputs[1].view(torch.int16))
+    expected, routed, magnitude = reference(inputs)
+    check(outputs[0], expected, routed, magnitude)
 
 
 @pytest.mark.parametrize("tokens,topk,experts,routing,extra_blocks", [(300, 2, 3, "random", 1), (2048, 8, 32, "ep8", 2)])
@@ -186,10 +212,23 @@ def test_validate_extents():
 
 @pytest.mark.parametrize(
     "tokens,hidden_dim,inter_dim,topk,experts,routing",
-    [(300, 512, 256, 2, 3, "random"), (1024, 4096, 2048, 8, 32, "ep_uniform"), (2048, 4096, 2048, 8, 32, "ep8")],
+    [
+        # BM256 blocks only; every block <= 128 routes; exactly 128 (row 127 the last route); exactly 129; mixed around
+        # 128 with Down K/128 = 3; MiMo-V2.6-Flash EP8 ranks (~32, ~64 and ~128 routes per expert).
+        (300, 512, 256, 2, 3, "random"),
+        (200, 512, 256, 2, 4, "random"),
+        (512, 512, 256, 8, 32, "balanced"),
+        (516, 512, 256, 8, 32, "balanced"),
+        (1000, 768, 384, 4, 32, "random"),
+        (1024, 4096, 2048, 8, 32, "ep_uniform"),
+        (2048, 4096, 2048, 8, 32, "ep8"),
+        (4096, 4096, 2048, 8, 32, "ep8"),
+        (LADDER_TOKENS, 256, 256, 4, len(LADDER), "ladder"),
+    ],
 )
 def test_gateup_down_fp8_pipeline(tokens, hidden_dim, inter_dim, topk, experts, routing):
-    """GEMM1 writes the sorted-row FP8 A2 and its scales; GEMM2 reads them."""
+    """GEMM1 writes the sorted-row FP8 A2 and its scales; GEMM2 reads them. Both pick the BM256 or the BM128 pipeline
+    per block; the rows the BM128 GateUp leaves unwritten (0x55 / NaN) must not reach the output."""
     if not is_gfx942():
         pytest.skip("gfx942 kernel")
     gateup = make_gateup_inputs(tokens, inter_dim, hidden_dim, topk, experts, routing, extra_blocks=1)
@@ -226,74 +265,14 @@ def test_gateup_down_fp8_pipeline(tokens, hidden_dim, inter_dim, topk, experts, 
         check(out, expected, routed, magnitude)
 
 
-BM128_SHAPES = [
-    # tokens, hidden, inter, topk, experts, routing: every block <= 128 routes, exactly 128 (row 127 the last route),
-    # exactly 129 (BM256 only), mixed around 128 with Down K/128 = 3, MiMo-V2.6-Flash EP8 ranks (~64 and ~128 per expert).
-    (200, 512, 256, 2, 4, "random"),
-    (512, 512, 256, 8, 32, "balanced"),
-    (516, 512, 256, 8, 32, "balanced"),
-    (1000, 768, 384, 4, 32, "random"),
-    (2048, 4096, 2048, 8, 32, "ep8"),
-    (4096, 4096, 2048, 8, 32, "ep8"),
-]
-
-
-@pytest.mark.parametrize("tokens,hidden_dim,inter_dim,topk,experts,routing", BM128_SHAPES)
-def test_gateup_down_bm128(tokens, hidden_dim, inter_dim, topk, experts, routing):
-    """bm128: blocks with no route at row 128 run the 128-row pipelines. GateUp equals the BM256 kernel bit for bit on
-    every row it computes and leaves rows 128..255 of those blocks unwritten; Down (either way) on that output."""
-    if not is_gfx942():
-        pytest.skip("gfx942 kernel")
-    gateup = make_gateup_inputs(tokens, inter_dim, hidden_dim, topk, experts, routing, extra_blocks=1)
-    inputs = make_inputs(tokens, hidden_dim, inter_dim, topk, experts, routing, extra_blocks=1)
-    assert torch.equal(gateup["sorted_ids"][: -SORT_BLOCK_M], inputs["sorted_ids"][: -SORT_BLOCK_M])
-    capacity = inputs["expert_ids"].numel() * SORT_BLOCK_M
-    results = []
-    for bm128 in (False, True):
-        a2 = torch.full((capacity, inter_dim), 0x55, device="cuda", dtype=torch.uint8)
-        a2_scale_t = torch.full((inter_dim // 128, capacity), float("nan"), device="cuda")
-        run_gateup(gateup, a2.view(dtypes.fp8), a2_scale_t, topk, bm128=bm128)
-        results.append((a2, a2_scale_t))
-    torch.cuda.synchronize()
-    (a2_full, scale_full), (a2, a2_scale_t) = results
-    num_valid = int(inputs["num_valid_ids"][0])
-    probe = inputs["sorted_ids"][:num_valid].view(-1, SORT_BLOCK_M)[:, 128].long()
-    big = ((probe & 0xFFFFFF) < tokens) & ((probe >> 24 & 0xFF) < topk)
-    written = (big[:, None] | (torch.arange(SORT_BLOCK_M, device="cuda") < 128)).view(-1)
-    assert torch.equal(a2[:num_valid][written], a2_full[:num_valid][written])
-    assert (a2[:num_valid][~written] == 0x55).all() and (a2[num_valid:] == 0x55).all()
-    scale, scale_full = a2_scale_t.t()[:num_valid], scale_full.t()[:num_valid]
-    assert torch.equal(scale[written].view(torch.int32), scale_full[written].view(torch.int32))
-    assert scale[~written].isnan().all() and a2_scale_t[:, num_valid:].isnan().all()
-    # The reference reads the same FP8 rows in [tokens, topk] order.
-    ids = inputs["sorted_ids"][:num_valid].long()
-    token, slot = ids & 0xFFFFFF, ids >> 24 & 0xFF
-    positions = ((token < tokens) & (slot < topk)).nonzero().squeeze(1)
-    routed_rows = token[positions] * topk + slot[positions]
-    a2_routed = torch.zeros((tokens * topk, inter_dim), device="cuda", dtype=torch.uint8)
-    a2_routed[routed_rows] = a2[positions]
-    scale_routed = torch.ones((tokens * topk, inter_dim // 128), device="cuda")
-    scale_routed[routed_rows] = a2_scale_t.t()[positions]
-    inputs.update(
-        a2=a2_routed.view(dtypes.fp8).view(tokens, topk, inter_dim),
-        a2_scale_t=scale_routed.t().contiguous(),
-        a2_sorted=a2.view(dtypes.fp8),
-        a2_scale_sorted_t=a2_scale_t,
-    )
-    expected, routed, magnitude = reference(inputs)
-    out = torch.empty((tokens, hidden_dim), device="cuda", dtype=torch.bfloat16)
-    for single_store, bm128 in ((False, True), (True, True), (True, False)):
-        out.fill_(float("nan"))
-        run_kernel(inputs, out, single_store=single_store, bm128=bm128)
-        torch.cuda.synchronize()
-        check(out, expected, routed, magnitude)
-
-
-@pytest.mark.parametrize("bm128", [False, True])
-@pytest.mark.parametrize("tokens,routing", [(64, "random"), (1000, "random"), (4096, "random"), (8192, "ep_uniform")])
-def test_fused_entry(tokens, routing, bm128):
+@pytest.mark.parametrize(
+    "tokens,routing", [(64, "random"), (1000, "random"), (4096, "random"), (6144, "random"), (8192, "ep_uniform")]
+)
+def test_fused_entry(tokens, routing):
     """fused_moe_a8w8_blockscale_gfx942 (what aiter.fused_moe calls) on aiter's EP moe_sorting(256) without zeroing, a
-    MiMo-V2.6-Flash EP8 rank: small blocks only, mixed (T=4096 random) and big blocks only (T=8192)."""
+    MiMo-V2.6-Flash EP8 rank: BM128 blocks only, mixed (T=4096 / 6144 random) and BM256 blocks only (T=8192). Up to
+    ATOMIC_TOKENS tokens the entry clears out and adds every route, above it stores single-route rows; with
+    out_cleared the sort clears out."""
     import test_fmoe_a8w8_blockscale_asm_gfx942 as asm_t
     from aiter.fused_moe import moe_sorting
     from pyhip.contrib.flydsl.moe_a8w8_blockscale_gfx942 import fused_moe_a8w8_blockscale_gfx942
@@ -305,15 +284,15 @@ def test_fused_entry(tokens, routing, bm128):
     expected = asm_t.reference(inputs)
     out = torch.empty((tokens, hidden_dim), device="cuda", dtype=torch.bfloat16)
     no_zero = torch.empty((0, 0), device="cuda", dtype=torch.bfloat16)
-    for _ in range(2):
+    for out_cleared in (False, True):
         out.fill_(float("nan"))
         sorted_ids, sorted_weights, expert_ids, num_valid_ids, _ = moe_sorting(
             inputs["topk_ids"], inputs["topk_weights"], experts * ep, hidden_dim, dtypes.bf16, SORT_BLOCK_M,
-            inputs["expert_mask"], output=no_zero,
+            inputs["expert_mask"], output=out if out_cleared else no_zero,
         )
         fused_moe_a8w8_blockscale_gfx942(
             inputs["a"], inputs["a_scale_t"], inputs["w1"], inputs["w1_scale"], inputs["w2"], inputs["w2_scale"], sorted_ids,
-            sorted_weights, expert_ids, num_valid_ids, out, topk, bm128=bm128,
+            sorted_weights, expert_ids, num_valid_ids, out, topk, out_cleared=out_cleared,
         )
         torch.cuda.synchronize()
         asm_t.check(inputs, out, expected)

@@ -1,4 +1,4 @@
-"""Correctness and performance of the gfx942 FP8 block-scale MoE GateUp (BM256) FlyDSL kernel."""
+"""Correctness and performance of the gfx942 FP8 block-scale MoE GateUp FlyDSL kernel (BM256 / BM128 per block)."""
 
 import argparse
 import json
@@ -15,14 +15,31 @@ from aiter import dtypes
 from aiter.ops.shuffle import shuffle_weight
 
 SORT_BLOCK_M = 256
+# A block with no route at this row holds at most 128 routes: the BM128 pipeline computes the 16-row slices that hold
+# them if the block is its expert's only one, rows 0..127 if it continues the previous block's expert.
+SMALL_M_ROWS = 128
+SLICE_ROWS = 16
 
 
 def is_gfx942():
     return torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] == "gfx942"
 
 
+# Routes per expert around every 16-row slice count of the BM128 pipeline: experts with one block (1 to 8 slices,
+# then two BM256 blocks), experts whose last block follows a full 256-row block with 1 to 128 routes, one with three.
+LADDER = (1, 16, 17, 32, 33, 48, 49, 64, 65, 80, 81, 96, 97, 112, 113, 128, 129, 256, 257, 273, 289, 305, 321, 337, 353, 369, 384, 600)
+LADDER_TOKENS = sum(LADDER)
+
+
 def make_routes(tokens, topk, experts, routing, generator):
     """Return (token, slot, expert) of every route; each (token, slot) appears at most once."""
+    if routing == "ladder":
+        # LADDER[e] routes of expert e, every token with one route.
+        assert experts == len(LADDER) and tokens == LADDER_TOKENS
+        token = torch.randperm(tokens, generator=generator)
+        expert = torch.repeat_interleave(torch.arange(experts), torch.tensor(LADDER))
+        slot = torch.randint(0, topk, (tokens,), generator=generator)
+        return token, slot, expert
     if routing == "ep_uniform":
         # One rank of EP over topk * experts global experts: every token has exactly one
         # local route and every local expert gets tokens / experts rows.
@@ -164,19 +181,42 @@ def run_kernel(inputs, out, out_scale_t, topk, **kw):
     return moe_gateup_a8w8_blockscale_gfx942_lds(*args, **kw)
 
 
+def written_rows(inputs):
+    """Mask over sorted rows [0, num_valid) of the rows the GateUp writes: all 256 of a block with a route at row
+    128 (BM256); of a block without one (BM128) rows 0..127 if it continues the previous block's expert, else the
+    16-row slices up to the last route."""
+    tokens, _, _, topk, _ = inputs["shape"]
+    num_valid = int(inputs["num_valid_ids"][0])
+    ids = inputs["sorted_ids"][:num_valid].view(-1, SORT_BLOCK_M).long()
+    routed = ((ids & 0xFFFFFF) < tokens) & ((ids >> 24 & 0xFF) < topk)
+    experts = inputs["expert_ids"][: ids.shape[0]]
+    continues = torch.zeros(ids.shape[0], device="cuda", dtype=torch.bool)
+    continues[1:] = experts[1:] == experts[:-1]
+    rows = torch.arange(SORT_BLOCK_M, device="cuda")
+    used = (routed[:, :SMALL_M_ROWS] * (rows[:SMALL_M_ROWS] + 1)).amax(dim=1)
+    slices = ((used + SLICE_ROWS - 1) // SLICE_ROWS).clamp_min(1) * SLICE_ROWS
+    count = torch.where(routed[:, SMALL_M_ROWS], SORT_BLOCK_M, torch.where(continues, SMALL_M_ROWS, slices))
+    return (rows < count[:, None]).view(-1)
+
+
 def check_fp8_sorted(inputs, a2, a2_scale_t, sentinel):
     rows, scale = sorted_fp8_reference(inputs)
     num_valid = rows.shape[0]
-    kernel_scale = a2_scale_t.t()[:num_valid]
+    written = written_rows(inputs)
+    rows, scale = rows[written], scale[written]
+    got = a2[:num_valid][written]
+    kernel_scale = a2_scale_t.t()[:num_valid][written]
     torch.testing.assert_close(kernel_scale, scale, rtol=1e-4, atol=0)
-    dequant = (a2[:num_valid].float().view(num_valid, -1, 128) * kernel_scale[:, :, None]).view(num_valid, -1)
+    dequant = (got.float().view(got.shape[0], -1, 128) * kernel_scale[:, :, None]).view(got.shape[0], -1)
     diff = pyhip.calc_diff(dequant, rows)
     assert diff < 1e-3, f"calc_diff {diff}"
     # Requantized with the kernel's scales, only FP32 rounding differences may flip an FP8 rounding.
     requant = quantize_fp8(rows, kernel_scale)
-    mismatch = (requant.view(torch.uint8) != a2[:num_valid].view(torch.uint8)).float().mean().item()
+    mismatch = (requant.view(torch.uint8) != got.view(torch.uint8)).float().mean().item()
     assert mismatch < 0.01, f"FP8 mismatch {mismatch:.4f}"
-    # Capacity past the valid blocks is never written.
+    # Rows 128..255 of the BM128 blocks and the capacity past the valid blocks are never written.
+    assert (a2[:num_valid][~written].view(torch.uint8) == sentinel).all()
+    assert a2_scale_t.t()[:num_valid][~written].isnan().all()
     assert (a2[num_valid:].view(torch.uint8) == sentinel).all()
     assert a2_scale_t[:, num_valid:].isnan().all()
     return diff
@@ -191,6 +231,7 @@ def check_fp8_sorted(inputs, a2, a2_scale_t, sentinel):
         (4096, 128, 256, 8, 32, "balanced", 1),
         (1024, 2048, 4096, 8, 32, "ep_uniform", 3),
         (2048, 2048, 4096, 8, 32, "ep8", 1),
+        (LADDER_TOKENS, 128, 384, 4, len(LADDER), "ladder", 1),
     ],
 )
 def test_gateup_fp8_sorted(tokens, inter_dim, hidden_dim, topk, experts, routing, extra_blocks):
@@ -210,6 +251,56 @@ def test_gateup_fp8_sorted(tokens, inter_dim, hidden_dim, topk, experts, routing
         if previous is not None:
             assert torch.equal(a2, previous[0]) and torch.equal(a2_scale_t.view(torch.int32), previous[1].view(torch.int32))
         previous = a2.clone(), a2_scale_t.clone()
+
+
+def force_bm256(inputs):
+    """sorted_ids with row 128 of every BM128 block made a route (a copy of the block's row 0), so that every block
+    takes the BM256 pipeline, and the mask of the blocks changed."""
+    num_valid = int(inputs["num_valid_ids"][0])
+    forced = inputs["sorted_ids"].clone()
+    blocks = forced[:num_valid].view(-1, SORT_BLOCK_M)
+    small = ~written_rows(inputs).view(-1, SORT_BLOCK_M)[:, SMALL_M_ROWS]
+    blocks[small, SMALL_M_ROWS] = blocks[small, 0]
+    return forced, small
+
+
+@pytest.mark.parametrize(
+    "tokens,inter_dim,hidden_dim,topk,experts,routing",
+    [
+        # Every block <= 128 routes, exactly 128 (row 127 the last route), mixed around 128, a MiMo-V2.6-Flash EP8
+        # rank; every slice count with K / 128 even, odd and 1.
+        (200, 256, 512, 2, 4, "random"),
+        (512, 256, 512, 8, 32, "balanced"),
+        (1000, 384, 768, 4, 32, "random"),
+        (2048, 2048, 4096, 8, 32, "ep8"),
+        (LADDER_TOKENS, 256, 512, 4, len(LADDER), "ladder"),
+        (LADDER_TOKENS, 128, 384, 4, len(LADDER), "ladder"),
+        (LADDER_TOKENS, 128, 128, 4, len(LADDER), "ladder"),
+    ],
+)
+def test_gateup_bm128_equals_bm256(tokens, inter_dim, hidden_dim, topk, experts, routing):
+    """The BM128 pipeline writes the BM256 pipeline's bytes: the same routes with row 128 of every block made a route
+    (so every block runs BM256) give the same rows wherever BM128 writes, and BM128 writes only the 16-row slices
+    up to a block's last route."""
+    if not is_gfx942():
+        pytest.skip("gfx942 kernel")
+    inputs = make_inputs(tokens, inter_dim, hidden_dim, topk, experts, routing, extra_blocks=1)
+    capacity = inputs["expert_ids"].numel() * SORT_BLOCK_M
+    num_valid = int(inputs["num_valid_ids"][0])
+    written = written_rows(inputs)
+    forced, small = force_bm256(inputs)
+    assert small.any(), "the shape needs a block with at most 128 routes"
+    results = []
+    for sorted_ids in (inputs["sorted_ids"], forced):
+        a2 = torch.full((capacity, inter_dim), 0x55, device="cuda", dtype=torch.uint8)
+        a2_scale_t = torch.full((inter_dim // 128, capacity), float("nan"), device="cuda")
+        run_kernel(dict(inputs, sorted_ids=sorted_ids), a2.view(dtypes.fp8), a2_scale_t, topk)
+        results.append((a2[:num_valid], a2_scale_t.t()[:num_valid].view(torch.int32)))
+    torch.cuda.synchronize()
+    (a2, scale), (a2_forced, scale_forced) = results
+    assert not (a2_forced == 0x55).all(dim=1).any(), "every row of every block is written with a route at row 128"
+    assert torch.equal(a2[written], a2_forced[written]) and torch.equal(scale[written], scale_forced[written])
+    assert (a2[~written] == 0x55).all()
 
 
 def sustained(fn, flops, seconds):

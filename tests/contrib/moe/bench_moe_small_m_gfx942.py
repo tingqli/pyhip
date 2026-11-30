@@ -1,17 +1,15 @@
-"""Small-M timing: aiter gfx942 1-stage asm fmoe_fp8_blockscale_g1u1 vs our FlyDSL paths.
+"""Small-M timing: aiter gfx942 1-stage asm fmoe_fp8_blockscale_g1u1 vs our FlyDSL path.
 
 One EP8 rank of MiMo-V2.6-Flash (hidden 4096, moe_inter 2048, 256 experts, top-8: 32 local experts), inputs of
 test_fmoe_a8w8_blockscale_asm_gfx942.make_inputs. Paths (each writes its own out and is checked after timing):
   asm <k>:       aiter moe_sorting(block_m of k, zeroing out) + the asm kernel k ("sort+asm" in the summary)
-  bm256:         moe_sorting(256, no zeroing) + route counts + zero rows + GateUp 2x4_pf1 FP8 + Down 4x2_pf1 single_store
-                 (fused_moe_a8w8_blockscale_gfx942 with bm128=False)
-  bm128:         as bm256 with bm128=True (the entry's default): in both kernels a block with no route at row 128 runs
-                 the 128-row pipeline; same grids
-  merged:        moe_sorting(256, zeroing out) + fused_moe_a8w8_blockscale_gfx942_mixed (the path
-                 fused_moe_a8w8_blockscale_gfx942_sort takes): one merged GateUp and one merged Down launch, BM256 tiles
-                 for blocks with a route at row 128 and 8-wave pair tasks for the others, the Down adding with BF16
-                 atomics. Checked like the others against the asm test's reference (SiLU output re-quantized per
-                 (row, 128)).
+  flydsl:        moe_sorting(256, no zeroing) + fused_moe_a8w8_blockscale_gfx942 (GateUp 2x4_pf1 FP8 + Down 4x2_pf1):
+                 one workgroup per (256-row sorted block, N tile); in both kernels a block with a route at row 128
+                 runs the 256-row pipeline (BM256), a block without one the BM128 pipeline. Up to ATOMIC_TOKENS
+                 tokens the entry clears out and the Down adds every route; above, route counts + zero rows +
+                 single_store. Checked like the asm paths against the asm test's reference (SiLU output re-quantized
+                 per (row, 128)).
+  flydsl_cleared: moe_sorting(256, zeroing out) + the entry with out_cleared=True: the Down adds every route.
 Kernel-only variants ("k:" prefix) time one kernel with the routes sorted (256) beforehand.
 
 Method (docs/record/moe_small_m_gfx942.md): queued blocks as in bench_moe_a8w8_blockscale_gfx942_vs_asm.py (head-start
@@ -43,7 +41,7 @@ def parse_args(argv=None):
     parser.add_argument("--routing", default="ep_uniform", choices=["ep_uniform", "random", "balanced"])
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--asm", nargs="*", help="asm kernels (default: all host-sorted kernels of the CSV); auto is always kept")
-    parser.add_argument("--paths", nargs="+", default=["asm", "bm128", "merged"], choices=["asm", "bm256", "bm128", "merged"])
+    parser.add_argument("--paths", nargs="+", default=["asm", "flydsl"], choices=["asm", "flydsl", "flydsl_cleared"])
     parser.add_argument("--kernels", action="store_true", help="also time single kernels (sorts, counts, GateUp, Down)")
     parser.add_argument("--clones", type=int, default=2)
     parser.add_argument("--samples", type=int, default=32, help="per variant, a multiple of --rounds")
@@ -128,10 +126,7 @@ def main(argv=None):
     import test_fmoe_a8w8_blockscale_asm_gfx942 as asm_t
     from aiter import dtypes
     from aiter.fused_moe import moe_sorting
-    from pyhip.contrib.flydsl import moe_merged_a8w8_blockscale_gfx942 as merged
-    from pyhip.contrib.flydsl.moe_a8w8_blockscale_gfx942 import (
-        fused_moe_a8w8_blockscale_gfx942, fused_moe_a8w8_blockscale_gfx942_mixed, max_sorted_blocks,
-    )
+    from pyhip.contrib.flydsl.moe_a8w8_blockscale_gfx942 import ATOMIC_TOKENS, fused_moe_a8w8_blockscale_gfx942, max_sorted_blocks
     from pyhip.contrib.flydsl.moe_down_a8w8_blockscale_gfx942_lds import (
         moe_down_a8w8_blockscale_gfx942_lds, moe_route_counts, moe_zero_rows,
     )
@@ -191,20 +186,12 @@ def main(argv=None):
             mark("sort")
             asm_t.run_kernel(c, s, k)
 
-        def path_bm256(c, bm128=False):
-            s = sort(256, False)
+        def path_flydsl(c, out_cleared=False):
+            s = sort(256, out_cleared)
             mark("sort")
             fused_moe_a8w8_blockscale_gfx942(
                 c["a"], c["a_scale_t"], c["w1"], c["w1_scale"], c["w2"], c["w2_scale"], s["sorted_ids"], s["sorted_weights"],
-                s["sorted_expert_ids"], s["num_valid_ids"], out, TOPK, bm128=bm128,
-            )
-
-        def path_merged(c):
-            s = sort(256, True)
-            mark("sort")
-            fused_moe_a8w8_blockscale_gfx942_mixed(
-                c["a"], c["a_scale_t"], c["w1"], c["w1_scale"], c["w2"], c["w2_scale"], s["sorted_ids"], s["sorted_weights"],
-                s["sorted_expert_ids"], s["num_valid_ids"], out, TOPK,
+                s["sorted_expert_ids"], s["num_valid_ids"], out, TOPK, out_cleared=out_cleared,
             )
 
         # name -> (prep or None, fn(clone), reference to check against or None, reads weights)
@@ -212,12 +199,10 @@ def main(argv=None):
         if "asm" in args.paths:
             for k in asm_names:
                 variants[f"asm {k}"] = (None, lambda c, k=k: path_asm(c, k), expected, True)
-        if "bm256" in args.paths:
-            variants["bm256"] = (None, path_bm256, expected, True)
-        if "bm128" in args.paths:
-            variants["bm128"] = (None, lambda c: path_bm256(c, True), expected, True)
-        if "merged" in args.paths:
-            variants["merged"] = (None, path_merged, expected, True)
+        if "flydsl" in args.paths:
+            variants["flydsl"] = (None, path_flydsl, expected, True)
+        if "flydsl_cleared" in args.paths:
+            variants["flydsl_cleared"] = (None, lambda c: path_flydsl(c, True), expected, True)
         if args.kernels:
             s256 = sort(256, False)
             blocks = min(s256["sorted_expert_ids"].numel(), max_sorted_blocks(tokens, TOPK, E))
@@ -227,35 +212,29 @@ def main(argv=None):
             counts = torch.empty(tokens, device="cuda", dtype=torch.int32)
             moe_route_counts(s256["sorted_ids"], s256["num_valid_ids"], e256, counts, TOPK)
 
-            def gateup256(c, bm128):
+            def gateup(c):
                 moe_gateup_a8w8_blockscale_gfx942_lds(
                     c["a"], c["w1"], c["a_scale_t"], c["w1_scale"], s256["sorted_ids"], e256, s256["num_valid_ids"], a2,
-                    a2_scale_t, TOPK, bm128=bm128,
+                    a2_scale_t, TOPK,
                 )
 
-            def down256(c, bm128):
+            # The Down of the flydsl path at this token count.
+            single_store = tokens > ATOMIC_TOKENS
+
+            def down(c):
                 moe_down_a8w8_blockscale_gfx942_lds(
                     a2, c["w2"], a2_scale_t, c["w2_scale"], s256["sorted_ids"], s256["sorted_weights"], e256,
-                    s256["num_valid_ids"], out, TOPK, zero_out=False, single_store=True, route_counts=counts, bm128=bm128,
+                    s256["num_valid_ids"], out, TOPK, zero_out=False, single_store=single_store,
+                    route_counts=counts if single_store else None,
                 )
 
             variants["k: sort256NZ"] = (None, lambda c: sort(256, False), None, False)
             variants["k: sort256Z"] = (None, lambda c: sort(256, True), None, False)
             variants["k: counts"] = (None, lambda c: moe_route_counts(s256["sorted_ids"], s256["num_valid_ids"], e256, counts, TOPK), None, False)
             variants["k: zero_rows"] = (None, lambda c: moe_zero_rows(out, counts), None, False)
-            if "bm256" in args.paths:
-                variants["k: gateup256"] = (None, lambda c: gateup256(c, False), None, True)
-                variants["k: down256"] = (None, lambda c: down256(c, False), None, True)
-            if "bm128" in args.paths:
-                variants["k: gateup_bm128"] = (None, lambda c: gateup256(c, True), None, True)
-                variants["k: down_bm128"] = (None, lambda c: down256(c, True), None, True)
-            if "merged" in args.paths:
-                variants["k: gateup_merged"] = (None, lambda c: merged.moe_gateup_merged(
-                    c["a"], c["w1"], c["a_scale_t"], c["w1_scale"], s256["sorted_ids"], e256, s256["num_valid_ids"], a2, a2_scale_t,
-                    TOPK), None, True)
-                variants["k: down_merged"] = (None, lambda c: merged.moe_down_merged(
-                    a2, c["w2"], a2_scale_t, c["w2_scale"], s256["sorted_ids"], s256["sorted_weights"], e256, s256["num_valid_ids"],
-                    out, TOPK), None, True)
+            if "flydsl" in args.paths or "flydsl_cleared" in args.paths:
+                variants["k: gateup"] = (None, gateup, None, True)
+                variants["k: down"] = (None, down, None, True)
             for k in asm_names if "asm" in args.paths else []:
                 sk = sort(asm_t.KERNELS[k]["block_m"], True)
                 variants[f"k: asm {k}"] = (out.zero_, lambda c, k=k, sk=sk: asm_t.run_kernel(c, sk, k), None, True)
@@ -371,12 +350,11 @@ def main(argv=None):
             redo = f" (+{contaminated[name]} contaminated blocks redone)" if contaminated[name] else ""
             print(f"  {name:28s} {med[name]:9.1f} {spread} {without_sort(name):10.1f} {flops / med[name] / 1e6:7.1f} "
                   f"{weight_bytes / med[name] / 1e6:7.2f}  {diffs.get(name, float('nan')):9.2e}  {checks.get(name, '')}{redo}", flush=True)
-        if tuned:
-            for ours in ("bm256", "bm128", "merged"):
-                if ours in med:
-                    print(f"  {ours}: {med[tuned] / med[ours]:.3f}x vs tuned {tuned} (with sort), "
-                          f"{without_sort(tuned) / without_sort(ours):.3f}x without sort; "
-                          f"{med['asm auto'] / med[ours]:.3f}x vs asm auto", flush=True)
+        for path in ("flydsl", "flydsl_cleared") if tuned else ():
+            if path in med:
+                print(f"  {path}: {med[tuned] / med[path]:.3f}x vs tuned {tuned} (with sort), "
+                      f"{without_sort(tuned) / without_sort(path):.3f}x without sort; "
+                      f"{med['asm auto'] / med[path]:.3f}x vs asm auto", flush=True)
         report["runs"].append(dict(
             tokens=tokens, routing=args.routing, routes=routes, routes_per_expert=per_expert.tolist(), flops=flops,
             weight_bytes=weight_bytes, samples_us=samples, stages_us=stages, checks=checks, diffs=diffs, tuned_asm=tuned,

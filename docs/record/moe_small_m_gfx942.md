@@ -1,11 +1,13 @@
 # gfx942 FP8 block-scale MoE：每 expert ≤128 routes 的 small-M 分支（分析、实现、优化记录）
 
-本文记录三版实现、一次运行时选路的尝试和 BM256 kernel 内的 128 行分支。**现在的代码只有两条路径**（§10）：
-aiter 入口 `fused_moe_a8w8_blockscale_gfx942`（BM256 + `single_store`，GateUp / Down 内的 128 行分支 `bm128` 默认开，
-§9）；`fused_moe_a8w8_blockscale_gfx942_sort` / `_mixed` 的方案 A（merged，§8），每个 stage 一次 launch，有第 128 行的
-block 走 BM256 tile，其余走 8-wave pair 任务（`src/contrib/flydsl/moe_merged_a8w8_blockscale_gfx942.py`）。BM256 GateUp / Down
-本身也只保留这两条路径用到的配置（§11）。第一至第三版
-和方案 B 的 4-wave small-M kernel 已从 `src` 删除，最后一版在 commit da764f5。§7 是第三版（4 wave、每 CU 2 个
+本文记录三版实现、一次运行时选路的尝试、BM256 kernel 内的 128 行分支、BM128 流水线的重写和它合并成单一流水线的
+过程。**现在的代码只有一条路径**（§12、§13、§14）：aiter 入口 `fused_moe_a8w8_blockscale_gfx942`。sort、grid、workgroup
+到任务的映射都以 256 行 block 为单位；GateUp / Down 在 kernel 内读 block 的第 128 行，是 route 走 256 行流水线
+（BM256），是 padding 走 BM128 流水线（§13、§14：权重直接进寄存器；8 个 wave 里 4 个计算、4 个搬 A；expert 唯一的
+block 只算有 route 的 16 行 slice，expert 的最后一个 block 算 0–127 行）。没有开关。128 行 LDS 流水线（§9、§12）在 §14
+删除。方案 A（merged，§8：`fused_moe_a8w8_blockscale_gfx942_sort` / `_mixed`，8-wave pair
+任务）已从 `src` 删除，最后一版在 commit 8bfd22e；第一至第三版
+和方案 B 的 4-wave small-M kernel 更早删除，最后一版在 commit da764f5。§7 是第三版（4 wave、每 CU 2 个
 workgroup、128×256 输出 tile 的 small-M kernel 加 BM256 kernel，两次 launch），§6 是第二版（4 wave、与 BM256 共用 256 行 sort 表、
 在 kernel 内按 block 选择路径），§1–§5 是第一版（8 wave、128 行 sort、host 端按 shape 选择）的分析与优化过程，roofline
 部分各版通用；前两版源码作为对照保存在
@@ -16,27 +18,72 @@ workgroup、128×256 输出 tile 的 small-M kernel 加 BM256 kernel，两次 la
 第三版 [docs/experiment/moe_small_m_gfx942/4wave_128/README.md](../experiment/moe_small_m_gfx942/4wave_128/README.md)，
 §8 [docs/experiment/moe_small_m_gfx942/merged/README.md](../experiment/moe_small_m_gfx942/merged/README.md)、
 [docs/experiment/moe_small_m_gfx942/split/README.md](../experiment/moe_small_m_gfx942/split/README.md)，
-§9 [docs/experiment/moe_small_m_gfx942/bm128/README.md](../experiment/moe_small_m_gfx942/bm128/README.md)。
+§9 [docs/experiment/moe_small_m_gfx942/bm128/README.md](../experiment/moe_small_m_gfx942/bm128/README.md)，
+§13 [docs/experiment/moe_small_m_gfx942/bm128_stream/README.md](../experiment/moe_small_m_gfx942/bm128_stream/README.md)，
+§14 [docs/experiment/moe_small_m_gfx942/bm128_single/README.md](../experiment/moe_small_m_gfx942/bm128_single/README.md)。
 代码：
 
-- [src/contrib/flydsl/moe_merged_a8w8_blockscale_gfx942.py](../../src/contrib/flydsl/moe_merged_a8w8_blockscale_gfx942.py)：
-  方案 A 的 pair 任务、任务扫描 plugin 和 `moe_gateup_merged`、`moe_down_merged`。
 - [src/contrib/flydsl/moe_a8w8_blockscale_gfx942.py](../../src/contrib/flydsl/moe_a8w8_blockscale_gfx942.py)：
-  aiter 入口 `fused_moe_a8w8_blockscale_gfx942`（`bm128=True`）、`fused_moe_a8w8_blockscale_gfx942_mixed`（256 行 sort 表上的
-  merged kernel，超过任务扫描容量时退回 BM256 + bm128）、`fused_moe_a8w8_blockscale_gfx942_sort`（sort + mixed）。
+  aiter 入口 `fused_moe_a8w8_blockscale_gfx942`。
 - [src/contrib/flydsl/moe_gateup_a8w8_blockscale_gfx942_lds.py](../../src/contrib/flydsl/moe_gateup_a8w8_blockscale_gfx942_lds.py)、
   [src/contrib/flydsl/moe_down_a8w8_blockscale_gfx942_lds.py](../../src/contrib/flydsl/moe_down_a8w8_blockscale_gfx942_lds.py)：
-  BM256 kernel 的 `bm128`（§9），以及方案 A 用的 `merged=` hook。
-- [tests/contrib/moe/test_moe_small_m_gfx942.py](../../tests/contrib/moe/test_moe_small_m_gfx942.py)、
+  GateUp / Down，kernel 内按 block 的第 128 行选流水线（§9、§12、§13、§14）。
+- [src/contrib/flydsl/moe_bm128_a8w8_blockscale_gfx942.py](../../src/contrib/flydsl/moe_bm128_a8w8_blockscale_gfx942.py)：
+  BM128 流水线（§13、§14）。
+- [tests/contrib/moe/test_gateup_a8w8_blockscale_gfx942.py](../../tests/contrib/moe/test_gateup_a8w8_blockscale_gfx942.py)、
+  [tests/contrib/moe/test_down_a8w8_blockscale_gfx942.py](../../tests/contrib/moe/test_down_a8w8_blockscale_gfx942.py)、
   [tests/contrib/moe/bench_moe_small_m_gfx942.py](../../tests/contrib/moe/bench_moe_small_m_gfx942.py)、
   [tests/contrib/moe/roofline_probe_gfx942.py](../../tests/contrib/moe/roofline_probe_gfx942.py)、
   [tests/contrib/moe/gpu_contention.py](../../tests/contrib/moe/gpu_contention.py)。
 
 ## 0. 结论
 
-### 精简（§10、§11）
+### BM128 单一流水线（§14）
 
-- 只保留 BM256 + bm128（aiter 路径）和 merged（`_sort` / `_mixed`）。4-wave small-M kernel、方案 B（split）、第三版的两次
+- 要求：没有第 128 行的 block 全部走同一条流水线，BM128 也用 8 个 wave，不能有回退。
+- kernel 内只按第 128 行在 BM256 / BM128 之间切换，128 行 LDS 流水线删除。BM128 只有一种布局：wave 0–3 计算（每个
+  4 组权重行，B 直接进寄存器），wave 4–7 把 A 搬进 LDS。
+- 8 个 wave 都计算时 T ≤ 1024 慢 4–8%（GateUp 8–11%）：每个 wave 的循环开销翻倍，持续态的功耗上限下它直接变成
+  时间；只陪跑 barrier 或只搬 A 的 wave 测不出开销。A 的暂存寄存器不在计算 wave 里之后，S = 7、8 也放得下 4 组。
+- 尾 block（延续前一个 block 的 expert）在 BM128 内部用默认 cache 策略、算满 8 个 slice，其余 block non-temporal、
+  只算有 route 的 slice。尾 block 只算有 route 的 slice 时 9216 ep 快 10%，但 8192 random 慢 2–3%。
+- 结果：相对 §13，28 个点（T = 256 .. 16384）的路径时间比值：除 ep_uniform 的 9216–10240 外都在 0.96–1.01 之间，
+  只有大 block 的点是 0.99–1.01。ep_uniform 9216 / 9728 / 10240（每个 expert 一个满 block 加 32–64 行的尾 block）
+  多次测量的中位数是 1.001 / 1.011 / 1.008（单次 0.993–1.029）：这些点上 Down 段慢 1–4%，GateUp 段快约 1%（14.6）；
+  相对 tuned asm（含 sort）T ≤ 2048 为 1.18–1.29×、T = 4096 为 1.08–1.33×、T ≥ 6144 为 1.23–1.64×（§13 同一会话
+  1.13–1.29×、1.06–1.31×、1.22–1.62×）。
+- 与 merged（8bfd22e）同场重测（14.9，T = 256 .. 32768 的 22 个点）：现在的缺省路径 9 个点快 1.5–14.6%（大 T 的
+  ep_uniform 来自 single_store，ep_uniform 12288 来自尾 block），9 个点慢 1.2–11.7%（random 8192 的 XCD 不均、9216 的
+  短尾 block、2048 的 A 流量、1024 的路径清零），T = 256、512 持平。
+- 各模型形状（14.10，EP8，每卡 all2all 之前 1024–4096 个 token）：MiMo-V2.6-Flash、DeepSeek-V4-Flash、Kimi-K3 的
+  24 个点里现在 16 个点快 1.8–11.1%，5 个点相差 1.3% 以内，merged 3 个点快（MiMo 1024 random 10.7%，其余 1.3–3.0%）。
+  Qwen3.8-Flash-Next 只有现在的版本支持；DeepSeek-V4-Pro、Qwen3.8-2.4T（H > 4096）两边都不支持。
+- 与最新 aiter（main `4960107ee`）的 MoE 比（14.11，同样的形状和 token 数，aiter 用它自己的调优工具调过）：现在的版本
+  快 1.25–1.59 倍（MiMo、DeepSeek-V4-Flash、Kimi-K3），Qwen3.8-Flash 快 1.50–2.47 倍；merged 快 1.26–1.55 倍。aiter
+  的调优结果在这些形状上都是 1-stage asm（CK 2-stage 更慢）。
+
+### BM128 流水线重写（§13）
+
+（§14 之后：尾 block 也走 BM128 流水线，布局改为 4 个 wave 计算 + 4 个 wave 搬 A。）
+
+
+- §12 之后 T ≤ 2048 只有 tuned asm 的 0.81–0.99×，merged 是 1.17–1.29×。原因：这些任务受权重流量限制，持续运行时
+  功率又在 750 W 的上限，每个权重字节花的指令和流量越少越快；旧的 128 行流水线不管有几个 route 都算 128 行，权重
+  还要经 LDS 转一次。
+- 新的 BM128 流水线（expert 唯一的 block）：权重直接从 global 进寄存器（non-temporal），只算有 route 的 16 行 slice
+  （运行时 1..8 个），S ≤ 6 时 4 个 wave、每个 4 组权重行。切换仍在 kernel 内，sort / grid / 任务映射不变。
+- 结果（相对 tuned asm，含 sort，GPU1 同一会话）：T ≤ 2048 为 1.14–1.31×（merged 1.17–1.29×，§12 的 BM128
+  0.81–0.99×）；T = 4096 为 1.08–1.32×；T ≥ 6144 与 §12 相同（差别在噪声内）。调用方让 sort 清零 out
+  （`out_cleared=True`，merged 路径的做法）时 T ≤ 1024 为 1.21–1.29×。
+- 与 merged 相比仍慢的点：T = 1024（3.5–4%，sort 清零 out 时反而快 4–8%）、T = 2048（2–4%）、ep_uniform T = 4096
+  （2%）：pair 任务两个 N tile 共用一份 A，路径上多一次清零的 launch；random T = 8192（12%）：merged 的稠密任务表让各
+  XCD 的 BM256 任务数相等，256 行为单位的派发做不到。
+
+### 精简（§10、§11、§12）
+
+- §12：只保留一种方案。sort 和 workgroup 的派发以 256 行 block 为单位，kernel 内看第 128 行在 BM256 / BM128 之间切换；
+  merged（`_sort` / `_mixed`、pair 任务、任务扫描）和 `bm128` 开关已删除。K 循环机器码不变，kernel 时间不变。
+- §10（当时的状态）：只保留 BM256 + bm128（aiter 路径）和 merged（`_sort` / `_mixed`）。4-wave small-M kernel、方案 B（split）、第三版的两次
   launch 路径和 BM256 的 `big_blocks_only` 已删除；保留的 kernel 机器码不变。
 - BM256 GateUp / Down 只保留 aiter 路径的配置：GateUp 2x4 + 排序后的 FP8 输出，Down 4x2 + 排序后的 A2 + BF16 atomic，
   可选 `single_store`、`bm128`、`merged`。`layout`、`xcd_swizzle`、`pair_blocks`、GateUp 的 BF16 输出、Down 的未排序 A2 和
@@ -834,3 +881,849 @@ random 为 1.433× / 1.560× / 1.458×（bm256 1.330× / 1.547× / 1.443×）。
   - [moe_gateup_a8w8_blockscale_gfx942.md](../moe_gateup_a8w8_blockscale_gfx942.md) 的 4x2、`pair_blocks`、BF16 输出；
   - [moe_a8w8_blockscale_gfx942.md](../moe_a8w8_blockscale_gfx942.md) §3、§6.1 的 `pair_blocks`。
 
+## 12. 精简：只保留 kernel 内的 BM256 / BM128 切换
+
+- 要求：block 的 route ≤ 128 时用 128 行流水线，但方案要简单。
+  - moe sorting 和 workgroup 的派发仍以 256 行（token）为单位。
+  - kernel 内动态判断 block 的第 128 行是否有效：有效走 BM256 的实现，无效走 BM128 的实现；切换逻辑尽量简单。
+- 这就是 §9 的做法，所以只是把别的方案删掉，并把切换写成唯一的路径：
+  - 删除 `src/contrib/flydsl/moe_merged_a8w8_blockscale_gfx942.py`（方案 A：pair 任务、kernel 内任务扫描、稠密任务表、
+    `MAX_BLOCKS` 容量退回）、`fused_moe_a8w8_blockscale_gfx942_mixed` / `_sort`、GateUp / Down 的 `merged=` hook。
+  - 删除 `bm128` 开关（入口、两个 kernel、compile 函数）：总是切换。
+  - 删除前的最后一版在 commit 8bfd22e。merged 在 T ≤ 2048 更快（§9.3：asm 的 1.14–1.34×，BM128 为 0.83–1.03×），
+    代价是自己的任务表和 pair 任务；需要时从 8bfd22e 取回。
+- 现在的 kernel（GateUp、Down 相同的结构）：
+
+  ```python
+  block = task // n_tiles                    # 任务映射不变：每个（256 行 block，N tile）一个 workgroup
+  if active:
+      _, has_row_128 = decode(uniform(load_i32(sorted_rsrc, (block * 256 + 128) * 4)))
+      if has_row_128:
+          run_task(256)                      # BM256
+      else:
+          run_task(128)                      # BM128
+  ```
+
+  - `run_task(tile_rows)` 是一份代码。两条流水线只差 A packet 的个数（tile_rows / 64）和一张表：下一个 K block 的
+    驻留操作数在哪个 stage 读入（GateUp `b_loads`，Down `a_loads`）。原来 K 循环里按 `stages == 4`、
+    `held_packets == 4` 分情况的写法改成查这张表。
+  - 第 128 行的判断用和其他行相同的 `decode`；block、N tile、sorted_ids 的 descriptor 在分支前算一次。
+  - 两条分支末尾各一条不同的空 inline asm（§9.2）保留：防止 SimplifyCFG 下沉公共尾部。
+- 机器码（MiMo 形状，与 8bfd22e 的 `bm128=True` 比，`22_final_isa.s`）：
+  - Down（有无 `single_store`）：只有入口（ISA 前 100 行）的 10 行不同，是 block、N tile 的标量计算提到分支前和
+    随之变化的 SGPR 编号；两条流水线逐字节相同。
+  - GateUp：两个 K 循环 opcode 相同（743 / 399 条）。差别都在 K 循环之外：入口、prologue、epilogue 的标量指令
+    （N tile 只算一次，共少 3 条）和个别指令的顺序，SGPR / VGPR 编号随之变化。
+  - VGPR 250 / 246、SGPR 72 / 65（`single_store` 69）不变，无 spill；route counts、zero rows kernel 逐字节相同。
+- kernel 时间（µs，GPU6，每个进程取 8 组 × 50 次排队调用的中位数，新旧各 3 个进程交替运行；没有做空闲门限检查，
+  只用来确认没有回退，差别在噪声内）：
+
+  | | T=1024 random（全是小 block） | T=4096 random（混合） | T=8192 ep_uniform（全是大 block） |
+  |---|---|---|---|
+  | GateUp 8bfd22e | 200.1–201.3 | 300.3–300.7 | 364.2–365.3 |
+  | GateUp 现在 | 198.7–199.3 | 298.5–301.8 | 364.6–365.7 |
+  | Down 8bfd22e | 94.3–95.4 | 164.3–165.2 | 201.6–204.1 |
+  | Down 现在 | 94.3–95.6 | 164.0–164.5 | 200.7–203.6 |
+
+- 流水线审计：`audit_moe_pipeline_gfx942.py` 用两条 inline asm 注释在 ISA 里切出每条流水线，四条（GateUp / Down ×
+  BM256 / BM128）都 PASS，`--self-test` 的 16 个故意改坏的版本都被发现。BM128 流水线以前没有审计过。
+- 测试（38 passed）：
+  - `test_gateup_a8w8_blockscale_gfx942.py`：`check_fp8_sorted` 只比较 kernel 会写的行（大 block 的 256 行、小 block 的
+    0–127 行），其余行必须保持哨兵值。`test_gateup_bm128_equals_bm256`：把每个小 block 的第 128 行改成 route
+    （复制第 0 行）后全部 block 走 BM256，0–127 行与原表（BM128）的结果逐位相同。
+  - `test_down_a8w8_blockscale_gfx942.py`：`test_down`（atomic、single_store）；`test_gateup_down_fp8_pipeline` 合并了原来的
+    bm128 形状（只有小 block、恰好 128 / 129、混合、MiMo EP8）；`test_fused_entry` 加 T=6144。
+  - `test_moe_small_m_gfx942.py`（merged）已删除。
+- bench：`bench_moe_small_m_gfx942.py` 的 paths 只剩 asm、flydsl。
+- 实验目录（`docs/experiment/moe_small_m_gfx942/`）里用到 merged、`bm128=`、bench 的 bm256 / bm128 / merged 路径的工具，
+  要在 8bfd22e 上运行。
+
+## 13. BM128 流水线重写：权重直接进寄存器，只算有 route 的行
+
+要求：§12 的简化之后 BM128 比 merged 慢很多（T ≤ 2048：asm 的 0.83–1.03× 对 1.14–1.34×），要找出原因并重新优化
+BM128 的 kernel 实现，不能有回退，仍然用 kernel 内运行时切换的办法（sort、派发以 256 行为单位）。
+
+### 13.1 差距从哪里来
+
+同一会话重测（GPU1，`bench_moe_small_m_gfx942.py`，两轮合并，µs；8bfd22e 的 bm128 / merged）：
+
+| | T | 256 | 512 | 1024 | 2048 |
+|---|---|---|---|---|---|
+| 路径 ep_uniform | bm128 | 319 | 319 | 328 | 362 |
+| | merged | 211 | 236 | 246 | 277 |
+| GateUp kernel | bm128 | 190 | 193 | 197 | 210 |
+| | merged | 125–141 | 140 | 144 | 155 |
+| Down kernel | bm128 | 110 | 111 | 114 | 122 |
+| | merged | 66 | 74 | 78 | 89 |
+
+- **这些任务的时间不由计算量决定**：
+  - T ≤ 2048 时每个 expert 只有一个 block，每个（block，N tile）任务把这个 N tile 的权重读一遍，全部任务共读
+    768 MiB（GateUp 512，Down 256），与 route 数无关。流式读探针的上限是 5.0 TB/s。
+  - 持续运行（排队调用）时 amdsmi 采样到的 socket 功率对三种 kernel 都是 750 W（功耗上限），所以每次调用的时间
+    正比于每次调用的能量。同一个 kernel 的每轮中位数在两个档位之间跳（GateUp T=256：merged 125 / 141 µs，新 kernel
+    123 / 141 µs）；两档的功率读数相同，运行时的时钟没有读到，是哪个量在切换没有确认。
+  - 推断：省时间的办法是省每个权重字节上的指令和流量，而不是加并行度。依据是下面两条和 13.2 各种布局的对比（新
+    kernel，GateUp，S = 1，µs）：
+
+    | 本卡 expert 数（workgroup 数） | K = 1024 | K = 2048 | K = 4096 |
+    |---|---|---|---|
+    | 16（256） | 21.5 | 35.5 | 71.6 |
+    | 19（304） | 25.4 | 44.1 | 85.8 |
+    | 32（512） | 40.9 | 77.7 | 134.1 |
+    | 38（608） | 45.8 | 82.1 | 151.3 |
+
+    - 固定开销（launch、prologue、epilogue）每个 kernel 7–10 µs；其余时间与权重字节数成正比，约 4.1–4.4 TB/s，
+      与同时在跑的 workgroup 数（128–304）无关。
+    - B 提前 3 个 K block 预取（寄存器 ring 4）没有收益（T=256 134.0 对 135.5 µs，T=1024..4096 慢 1–9%）：不是延迟
+      受限。
+- **旧的 128 行流水线多花的指令**：
+  1. 不管 block 有几个 route 都算 128 行：T=256 每个 expert 8 个 route，94% 的 MFMA 和 dequant 算的是 padding。
+  2. B 经 LDS：global → VGPR → LDS → VGPR，每个 K block GateUp 4 个、Down 8 个 barrier；权重用默认 cache 策略。
+- **路径**：bm128 路径多 3 次小 launch（清零 counts、`moe_route_counts`、`moe_zero_rows`，路径上约 10 µs）；merged
+  路径让 sort 清零 out（T=1024 时 sort 只多 1.2 µs），Down 全部用 atomic。
+
+### 13.2 新的 BM128 流水线
+
+设计见 [design_moe_a8w8_blockscale_gfx942.md](../design_moe_a8w8_blockscale_gfx942.md) §5；代码在
+`src/contrib/flydsl/moe_bm128_a8w8_blockscale_gfx942.py`，GateUp / Down 各展开一份。
+
+- 运行时用 ballot 求 block 用到的行数，取 1..8 个 16 行 slice；K 循环和 epilogue 每个 slice 数一份。
+- B 从 global 直接进 VGPR（`shuffle_weight(16,16)` 的每 lane 16 B 就是 MFMA 的操作数），提前一个 K block，
+  non-temporal；没有 LDS 拷贝，B 的路径上没有 barrier。
+- A 经 LDS，两个 tile 交替，每个 K block 一个 barrier（单 tile + 两个 barrier 慢 1–2%）。
+- S ≤ 6：4 个 wave、每个 4 组权重行，另外 4 个 wave 直接结束；S = 7、8：8 个 wave、每个 2 组。
+- 每个元素的运算及顺序与 BM256 相同：GateUp 输出逐字节相同，Down 每个 route 的值相同。
+
+各步的效果（GateUp T=256，kernel 单测的快档 / 路径里的 GateUp 段，µs）：
+
+| | kernel 单测 | 路径内 |
+|---|---|---|
+| §12 的 128 行 LDS 流水线 | 186–190 | 177 |
+| 按 slice 计算 + B 直接进寄存器（non-temporal）+ A 双缓冲，8 wave × 2 组 | 132–135 | 134–136 |
+| S ≤ 6 改为 4 wave × 4 组 | 123–124 | 124 |
+| merged（pair 任务） | 125 | – |
+
+- **non-temporal**：只有这个任务读这些权重。默认策略下 GateUp 慢 7–9%，Down 慢 3–6%。
+- **4 wave × 4 组**（merged 的 pair 任务每半边也是这个形状）：
+  - 一次 LDS 读到的 A slice 喂 4 条 MFMA 链；拷 A、读 LDS、过 barrier 的 wave 少一半。
+  - 验证：把 merged 的 pair 任务改成只算一个 N tile（wave 4–7 直接结束），256 MiB 用 68.0 µs；8 wave × 2 组同样的
+    256 MiB（16 个 expert）用 71.4 µs。wave 结束后 `s_barrier` 只等剩下的 wave，没有挂起。
+  - 按 S 的分界（路径，ep_uniform，µs，4 组 / 2 组）：S = 3 276 / 285，S = 5 297 / 309–312，S = 6 320 / 327。
+    S = 7、8 用 4 组会 spill（VGPR 256，spill 30–42 / 129–484 个），所以分界是 6。
+
+### 13.3 三路切换：expert 的最后一个 block 仍走 128 行 LDS 流水线
+
+block 没有第 128 行时再看它是否延续前一个 block 的 expert（两次 uniform load）。延续的 block（"尾 block"）与该
+expert 的 BM256 任务读同样的权重，试过让它也走 BM128 流水线（当时是 8 wave × 2 组的版本；路径，µs）：
+
+| 尾 block 的流水线 | random T=8192 | ep T=9216（每 expert 256 + 32） | ep T=12288（256 + 128） |
+|---|---|---|---|
+| 128 行 LDS（采用） | 706 | 770 | 800 |
+| BM128，non-temporal | 745 | – | – |
+| BM128，默认 cache 策略 | 720 | 702 | 811 |
+| BM128，默认策略，用 `s_sleep` 拖到 128 行流水线的速度 | 697 | 733 | 813 |
+
+- non-temporal 的尾 block 让同 expert 的 BM256 任务变慢（它们本来能从 cache 拿到一部分权重）。
+- 默认策略时每个 XCD 都有尾 block 的负载（T=9216）快 9%，但 random T=8192、T=12288 慢 1–2%。没有一个设置在三个点
+  上都不慢，所以尾 block 保持 §12 的做法（机器码见 13.9）。
+- random T=8192 的时间由 BM256 任务最多的那个 XCD 决定（见 13.6），尾 block 换什么流水线都改变不了它。
+
+### 13.4 试过但没有采用的
+
+| 做法 | 结果 |
+|---|---|
+| B 预取加深到 3 个 K block | 无收益（13.1） |
+| K 循环里用 uniform 分支选 cache 策略 | LLVM 的 vmcnt 等待变保守（等到刚发出的 B），retire 的 FMA 被挪到 block 之间；改成编译期版本后去掉 |
+| pair 任务（一个 workgroup 算两个 N tile、共用 A），奇数 N tile 的 workgroup 直接退出 | 夹在中间的空 workgroup 让 GateUp 慢 4–6 µs（256 个真实任务 74–76 µs，没有空 workgroup 时 68–71 µs），与共用 A 的收益（S = 4 约 6 µs）相当 |
+| 每个 N tile 从不同的 K block 开始（错开各任务读 A 的时间） | 无收益（S = 4 GateUp 160.7 对 161.2 µs）：A 的开销不是同时 miss 造成的 |
+| GateUp 的 launch 顺便清零 out，Down 全用 atomic | T=256 快 2%；T = 512..2048 在 −3% 到 +7.5% 之间，没有稳定的收益 |
+| S = 7、8 也用 4 组 | VGPR 不够（13.2） |
+
+### 13.5 A 的流量：与 merged 剩下的差距
+
+- 试验：让 A 的 global load 全部越界（不访存，LDS 写照常），GateUp S = 4 从 161 µs 降到 149.5 µs。A 的 global 流量
+  （每个 workgroup 64 行 × 4096 B，是权重的 25%，主要来自 L2）占 7.5% 的时间。
+- merged 的 pair 任务两个 N tile 共用一份 A，这部分流量减半。这是它在 S = 2..6 仍比新流水线快 3–6% 的原因
+  （GateUp S = 4：148–153 对 157–161 µs；Down 86–89 对 92–95 µs）；S = 1 时 A 很小，新流水线不慢（123 对 125 µs）。
+- 256 行为单位、每个（block，N tile）一个 workgroup 的派发下，要共用 A 只能让一半的 workgroup 空转（13.4 第 3 行）。
+
+### 13.6 路径上的清零
+
+`fused_moe_a8w8_blockscale_gfx942` 的 `single_store` 缺省值改为按 T 选（路径，GPU4，12 轮中位数，µs）：
+
+| T | 256 | 512 | 1024 | 2048 | 3072 | 4096 |
+|---|---|---|---|---|---|---|
+| ep_uniform single_store（3 次小 launch） | 208.6 | 215.5 | 228.1 | 282.6 | 310.1 | 368.6 |
+| ep_uniform `out.zero_()` + atomic | 207.7 | 209.8 | 227.7 | 280.4 | 318.5 | 376.1 |
+| random single_store | 211.2 | 222.2 | 236.2 | 290.0 | – | – |
+| random `out.zero_()` + atomic | 209.9 | 217.1 | 227.7 | 282.5 | – | – |
+
+- T ≤ 2048（`ATOMIC_TOKENS`）且没有 num_rows：`out.zero_()` + atomic；否则 single_store。单 route 的行用 atomic 加到 0
+  上，结果与 store 相同。
+- 新参数 `out_cleared=True`：out 已由调用方清零，入口不再清零。aiter `moe_sorting` 拿到 out 作 moe_buf 时在 sort 的
+  launch 里清零（T ≤ 1024 多 0.5–1.2 µs，T=2048 多 3.5 µs），这是 merged 路径的做法；bench 的 `flydsl_cleared` 路径
+  测的就是它。
+
+### 13.7 结果
+
+相对 tuned asm（含 sort；GPU1，`bench_moe_small_m_gfx942.py --kernels`，8bfd22e 与当前代码交替各两轮，门限全部通过；
+每格是两轮全部样本的中位数 µs 和两轮加速比的平均；原始数据和工具在
+[bm128_stream/](../experiment/moe_small_m_gfx942/bm128_stream/README.md)，本机的 amd-smi 不报告 PTL 状态）：
+
+| 路由 | T | bm128（8bfd22e） | merged（8bfd22e） | 现在（`flydsl`） | 现在，sort 清零 out（`flydsl_cleared`） |
+|---|---|---|---|---|---|
+| ep_uniform | 256 | 319.1（0.826×） | 211.3（1.241×） | 214.0（1.220×） | 209.7（1.248×） |
+| | 512 | 319.4（0.858×） | 235.8（1.173×） | 219.6（1.245×） | 211.9（1.292×） |
+| | 1024 | 327.6（0.893×） | 246.2（1.185×） | 254.8（1.143×） | 237.4（1.240×） |
+| | 2048 | 361.6（0.926×） | 277.0（1.210×） | 288.8（1.147×） | 285.2（1.163×） |
+| | 4096 | 394.6（1.273×） | 368.4（1.364×） | 376.7（1.319×） | 382.2（1.297×） |
+| | 6144 | 518.8（1.352×） | 542.9（1.288×） | 525.6（1.336×） | 539.3（1.301×） |
+| | 8192 | 559.5（1.622×） | 592.0（1.532×） | 562.7（1.610×） | 590.6（1.538×） |
+| random | 256 | 321.1（0.814×） | 212.0（1.233×） | 213.7（1.222×） | 208.3（1.256×） |
+| | 512 | 328.7（0.828×） | 227.5（1.207×） | 221.7（1.224×） | 218.8（1.212×） |
+| | 1024 | 333.4（0.878×） | 244.8（1.197×） | 254.5（1.190×） | 224.5（1.250×） |
+| | 2048 | 362.5（0.990×） | 277.1（1.290×） | 284.2（1.305×） | 281.7（1.322×） |
+| | 4096 | 503.3（1.042×） | 511.8（1.026×） | 489.7（1.083×） | 487.6（1.092×） |
+| | 6144 | 535.0（1.322×） | 539.6（1.314×） | 532.8（1.331×） | 534.4（1.329×） |
+| | 8192 | 715.8（1.228×） | 638.4（1.377×） | 716.4（1.225×） | 717.1（1.223×） |
+
+- 对 §12 的 bm128：T ≤ 2048 快 20–33%，T = 4096 快 3–5%；T ≥ 6144 在 ±1.3% 内。
+- 对 merged（`flydsl`，即 aiter hook 现在的调用方式）：
+  - 快或持平（±1.3%）：T = 256、512，random T = 4096（快 4%），T = 6144，ep_uniform T = 8192（快 5%）。
+  - 慢：T = 1024（3.5–4%）、T = 2048（2.6–4.3%）、ep_uniform T = 4096（2.3%）、random T = 8192（12%）。
+- `flydsl_cleared` 与 merged 的清零方式相同：T ≤ 1024 快 1–10%，T = 2048 慢 1.7–3%。T ≥ 4096 时它不如 single_store
+  （ep_uniform 慢 1.5–5%）。
+- 同一批样本的 kernel 中位数（µs；功耗档使单轮中位数相差 10–15%）：
+
+  | 路由 | T | GateUp merged / 现在 | Down merged / 现在 |
+  |---|---|---|---|
+  | ep_uniform | 256 | 141.3 / 139.1 | 66.1 / 68.7 |
+  | | 512 | 140.2 / 141.6 | 73.9 / 69.0 |
+  | | 1024 | 144.3 / 146.0 | 77.8 / 80.8 |
+  | | 2048 | 154.7 / 173.6 | 88.7 / 92.2 |
+  | | 4096 | 218.1 / 226.4 | 125.8 / 129.7 |
+  | random | 2048 | 155.2 / 170.1 | 85.7 / 94.9 |
+  | | 4096 | 315.2 / 284.6 | 160.6 / 153.0 |
+  | | 8192 | 377.9 / 422.4 | 220.9 / 235.6 |
+
+对 §12 的回退检查（同一进程、同一批 buffer 交替运行新旧两棵源码树，12 轮，每轮 8 次计时；GPU4，没有做门限检查；
+路径总时间的中位数，µs）：
+
+| | 4096 random | 6144 random | 8192 ep | 8192 random | 9216 ep | 12288 ep | 12288 random | 16384 ep | 16384 random |
+|---|---|---|---|---|---|---|---|---|---|
+| §12 | 492.2 | 523.8 | 552.9 | 705.1 | 773.2 | 808.2 | 872.5 | 996.9 | 1058.0 |
+| 现在 | 484.7 | 530.2 | 553.2 | 704.7 | 781.0 | 806.9 | 872.7 | 1006.7 | 1062.8 |
+| 比值 | 0.985 | 1.012 | 1.001 | 0.999 | 1.010 | 0.998 | 1.000 | 1.010 | 1.005 |
+
+- 只有 BM256 任务的负载（6144 random、8192 / 16384 ep）在 1.000–1.012 之间。这些负载执行的 BM256 K 循环与 §12
+  相同（寄存器编号除外），两棵树完全相同的 sort / counts / 清零段也同步变化（+0.4–1.3%），所以这个量级的差别不能
+  归到 kernel 的指令上；GPU1 的 bench（上表 T=6144 / 8192，带门限）里新旧相差 −1.0% 到 +1.3%。每轮中位数的波动是
+  ±1.5–3%。
+
+### 13.8 与 merged 仍有差距的点及原因
+
+| 点 | 差距 | 原因 |
+|---|---|---|
+| T = 2048（S = 3..6），ep_uniform T = 4096 | 2–4% | pair 任务两个 N tile 共用一份 A（13.5）；另有路径上的清零（13.6） |
+| T = 1024，`flydsl` | 3.5–4% | 路径上的清零；`flydsl_cleared` 快 4–8% |
+| random T = 8192 | 12% | 派发：48 个 block 里 16 个是 3–37 行的尾 block，按 block 数连续切给 8 个 XCD 后，各 XCD 的 BM256 任务数是 6 个 64、一个 48、一个 80；时间由 80 的那个 XCD 决定。merged 的稠密任务表给每个 XCD 64 个 BM256 任务，尾 block 的任务排在后面 |
+
+- 第三行需要 kernel 内按 block 类型重排任务（每个 workgroup 扫描 sort 表），即 §12 删掉的任务表；256 行为单位的
+  简单派发做不到。
+
+### 13.9 机器码与验证
+
+- MiMo 形状的 `22_final_isa.s`：GateUp 250 VGPR、Down 254 VGPR（S = 6 的 4 组版本），LDS 64 KiB，SGPR / VGPR spill 0；
+  MFMA 1296 条（BM256 256、128 行 LDS 128、BM128 八个版本 912）。
+- LDS 流水线的 K 循环与 §12 比较（去掉寄存器编号）：GateUp 256 行（744 行）、Down 256 行 / 128 行（709 / 407 行）
+  逐条相同；GateUp 128 行（400 行、128 条 MFMA）指令相同，有 3 条 scale 的 `v_mul_f32` 和一组 MFMA / FMA 的先后不同
+  （LLVM 调度）。route counts、zero rows kernel 逐字节相同。
+- 测试（51 passed）：
+  - `test_gateup_a8w8_blockscale_gfx942.py`：新增 "ladder" 路由（各 expert 的 route 数取遍 1..8 个 slice 的边界，
+    K/128 为偶数、奇数、1）；`test_gateup_bm128_equals_bm256` 比较 BM128 / 128 行流水线写的行与 BM256 逐位相同，
+    不写的行保持哨兵值。
+  - `test_down_a8w8_blockscale_gfx942.py`：`test_down_bm128_equals_bm256`（atomic、single_store）；`test_fused_entry`
+    覆盖入口的两种清零方式和 `out_cleared`。
+- 审计：`audit_moe_pipeline_gfx942.py` 对两个 kernel 的 256 行、128 行 LDS 流水线共四条 PASS，`--self-test` 的改坏版本
+  都被发现；报告和时间线图在 `docs/moe_pipeline/`。BM128 流水线没有接入审计。
+- bench：`bench_moe_small_m_gfx942.py` 的 paths 为 asm、flydsl、flydsl_cleared；`k: down` 用入口在该 T 下的清零方式。
+
+### 13.10 测量上的教训
+
+- kernel 单独排队重复（持续态）与它在路径里的时间不同（例：ep T=12288 的 GateUp 525 对 467 µs）；判断有没有回退
+  要看路径里的时间。
+- 持续态有功耗档，单轮中位数在两档之间跳（相差 10–15%）；比较两个版本要交替很多轮，或在同一进程里用同一批 buffer
+  交替。
+- 同一进程交替时，两个版本里完全相同的代码段（sort、counts、清零）也会相差 1–3%：小于这个量级的差别不能归到
+  kernel 上。
+
+## 14. BM128 单一流水线：8 个 wave 分工，kernel 内只按第 128 行切换
+
+要求：没有第 128 行的 block 全部走同一条流水线（§13 是两条：expert 唯一的 block 走 BM128，expert 的最后一个 block 走
+128 行 LDS 流水线；BM128 内部 S ≤ 6 用 4 个 wave，S = 7、8 用 8 个 wave）；BM128 也用 8 个 wave；不能有回退。
+
+结果：
+
+- kernel 末尾只剩 `if 第 128 行是 route: BM256 else: BM128`。`run_task` 只有 256 行的版本，128 行 LDS 流水线删除。
+- BM128 是一条流水线、一种布局：wave 0–3 计算（每个 4 组权重行，B 直接进寄存器），wave 4–7 把 A 搬进 LDS；所有
+  slice 数都是这个布局。
+- 流水线内部按 sort 表定两个参数：延续前一个 block 的 expert 的 block（"尾 block"）用默认 cache 策略、算满 8 个
+  slice；其余 block non-temporal、只算有 route 的 slice。
+- 相对 §13（路径，同进程交替）：28 个点里，除 ep_uniform 的 9216–10240 外比值都在 0.96–1.01 之间；只有 BM256 的
+  点是 0.99–1.01，即噪声的量级。ep_uniform 的 9216 / 9728 / 10240（每个 expert 一个满 block 加一个 32–64 行的
+  尾 block）多次测量的中位数是 1.001 / 1.011 / 1.008：Down 段慢 1–4%，GateUp 段快约 1%（14.6）。
+
+比较方法：`ab_inproc.py`（13.10），同一进程、同一批 buffer，每轮交替各版本，12–40 轮。表里的"比值"是各轮路径时间
+之比的中位数，括号内是 GateUp / Down 段中位数之比。基准（表头的"§13"）是本节改动之前的工作区，源码存在
+[bm128_single/variants/three_way/](../experiment/moe_small_m_gfx942/bm128_single/variants/three_way/)；各实验版本
+由 [bm128_single/variants/bm128_knobs.py](../experiment/moe_small_m_gfx942/bm128_single/variants/bm128_knobs.py)
+的开关生成。数据和工具：
+[docs/experiment/moe_small_m_gfx942/bm128_single/README.md](../experiment/moe_small_m_gfx942/bm128_single/README.md)。
+
+持续态的两个功耗档（13.10）在 T ≤ 1024 时让单次运行的中位数相差到 ±8%：T=1024 ep_uniform 的 §13 版本在四次运行里
+是 233.8、257.7、251.4、227.0 µs。这些点看配对的比值和多次运行，不看单个中位数。
+
+### 14.1 直接合并：所有小 block 都走 §13 的 BM128 流水线
+
+| 路由 T | §13 µs | 全部 BM128，non-temporal | | 全部 BM128，默认策略 | | 全部 128 行 LDS | |
+|---|---|---|---|---|---|---|---|
+| | | µs | 比值 | µs | 比值 | µs | 比值 |
+| 256 ep_uniform | 211.2 | 210.0 | 0.989（0.993 / 0.999） | 243.8 | 1.146（1.195 / 1.136） | 313.9 | 1.475（1.458 / 1.632） |
+| 1024 ep_uniform | 252.9 | 253.5 | 1.002（1.003 / 0.991） | 262.9 | 1.104（1.056 / 1.034） | 326.8 | 1.314（1.286 / 1.401） |
+| 2048 random | 291.7 | 290.4 | 0.989（0.995 / 0.992） | 305.3 | 1.038（1.053 / 1.040） | 357.5 | 1.224（1.201 / 1.312） |
+| 4096 random | 492.1 | 485.1 | 0.986（0.986 / 0.987） | 497.1 | 1.011（1.011 / 1.007） | – | – |
+| 8192 random | 706.0 | 736.5 | 1.045（1.044 / 1.066） | 721.9 | 1.022（1.021 / 1.042） | – | – |
+| 9216 ep_uniform | 765.6 | 729.7 | 0.959（0.941 / 0.950） | 699.6 | 0.911（0.901 / 0.911） | – | – |
+| 12288 ep_uniform | 805.4 | 835.2 | 1.039（1.048 / 1.027） | 819.1 | 1.017（1.015 / 1.028） | – | – |
+| 12288 random | 880.2 | 885.2 | 1.009（1.018 / 0.984） | 872.8 | 0.989（1.005 / 0.966） | – | – |
+| 16384 random | 1064.4 | 1059.4 | 0.992（0.994 / 0.995） | 1043.7 | 0.977（0.978 / 0.979） | – | – |
+
+- T ≤ 4096 没有尾 block，T ≥ 8192 没有 expert 唯一的小 block（13.3 的任务分布）。
+- non-temporal 让尾 block 的负载慢（8192 random 4.5%，12288 ep 3.9%）；默认策略让 T ≤ 2048 慢 4–15%。cache 策略要按
+  block 的种类选；它是指令的立即数，只能是两份 K 循环。
+- 全部走 128 行 LDS 流水线（§12 的状态）：T ≤ 2048 慢 22–48%。
+- 即使按种类选策略，尾 block 的负载仍有两个点慢 2%：8192 random（尾 block 3–37 行）和 12288 ep（尾 block 128 行：
+  8 wave × 2 组的 S = 8 比 128 行 LDS 流水线慢）。
+
+### 14.2 8 个 wave 都计算（每个 2 组权重行）
+
+所有 slice 数都用 §13 里 S = 7、8 的布局，cache 策略按 block 种类（两次运行）：
+
+| 路由 T | §13 µs | 8 wave × 2 组 µs | 比值 | 第二次：§13 / 8 wave × 2 组 µs | 比值 |
+|---|---|---|---|---|---|
+| 256 ep_uniform | 211.6 | 224.6 | 1.056（1.091 / 1.026） | 211.6 / 225.1 | 1.065（1.098 / 1.018） |
+| 512 ep_uniform | 215.2 | 228.0 | 1.044（1.089 / 1.010） | 215.4 / 232.1 | 1.079（1.106 / 1.044） |
+| 1024 ep_uniform | 233.8 | 242.1 | 1.041（1.076 / 0.992） | 257.7 / 239.1 | 0.923（0.940 / 0.890） |
+| 2048 ep_uniform | 286.0 | 295.8 | 1.036（1.059 / 0.985） | 288.0 / 291.5 | 1.007（1.035 / 0.970） |
+| 2048 random | 294.3 | 293.4 | 1.001（1.023 / 0.967） | 288.8 / 296.1 | 1.032（1.058 / 0.989） |
+| 4096 ep_uniform | 384.7 | 385.2 | 1.004（1.002 / 1.002） | 380.6 / 381.1 | 0.989（1.001 / 0.999） |
+| 4096 random | 492.9 | 488.4 | 0.999（0.991 / 0.989） | 497.2 / 493.2 | 0.990（0.993 / 0.995） |
+| 8192 random | 708.0 | 723.2 | 1.021（1.021 / 1.042） | 707.3 / 723.5 | 1.025（1.024 / 1.041） |
+| 9216 ep_uniform | 782.6 | 703.7 | 0.899（0.889 / 0.884） | 774.9 / 698.2 | 0.902（0.893 / 0.890） |
+| 12288 ep_uniform | 807.4 | 819.5 | 1.013（1.014 / 1.024） | 803.4 / 813.7 | 1.016（1.011 / 1.015） |
+| 12288 random | 885.0 | 871.8 | 0.986（1.000 / 0.960） | 878.3 / 879.7 | 0.999（1.014 / 0.978） |
+| 16384 random | 1067.7 | 1050.2 | 0.980（0.982 / 0.983） | 1062.6 / 1051.1 | 0.989（0.989 / 0.990） |
+
+- T ≤ 1024 慢 4–8%，都在 GateUp（+8–11%；Down 的比值 0.99–1.04）。第二次运行的 T=1024 是功耗档造成的：那次 §13 版本 12 轮里
+  9 轮在慢档（GateUp 145–150 µs，快档 130–133），8 wave 版本 11 轮在快档（136–143，慢档 158）；同档比较 8 wave 慢
+  5–7%。
+- GateUp 的 kernel 时间随 K 的变化（S = 1，每 expert 8 个 route，µs，各轮中位数的中位数，各四次运行的范围）：
+
+  | 本卡 expert 数 | K | §13（4 wave × 4 组） | 8 wave × 2 组 |
+  |---|---|---|---|
+  | 16 | 1024 | 22.3–22.6 | 21.6–21.9 |
+  | 16 | 2048 | 35.5–36.0 | 36.6–37.7 |
+  | 16 | 4096 | 64.4–69.1（最小 63.2–63.6） | 71.5–72.9（最小 69.9–71.2） |
+  | 32 | 1024 | 42.1–42.6 | 41.0–41.7 |
+  | 32 | 2048 | 75.5–77.0 | 77.7–78.9 |
+  | 32 | 4096 | 125.0–127.3 | 136.2–137.9 |
+
+  - 回退随 K 增大：K = 1024 时 8 wave 快 2–3%，K = 2048 慢 2–5%，K = 4096 慢 9–11%。Down 的 K 是 2048，所以 Down
+    只慢 2%。
+  - 不是每个任务的固定开销，也不是简单的每字节开销：任务越长，越接近持续的功耗上限（13.1），每个权重字节上的指令
+    才决定时间。
+- K 循环重排（barrier 挪到最后一个 slice 的 MFMA 之前，下一个 K block 的第一个 slice 在这些 MFMA 下面读）：S = 8 的
+  点快约 1%（12288 ep 1.013 → 1.004，4096 ep 1.004 → 0.986），其余在噪声内；分工之后（14.4）没有收益，没有采用。
+- A 也直接进寄存器（每个 wave 自己读 A 的 slice，K 循环里没有 LDS 和 barrier）：
+
+  | 路由 T | 256 ep | 512 ep | 1024 ep | 2048 ep | 4096 ep | 12288 ep | 12288 random |
+  |---|---|---|---|---|---|---|---|
+  | 比值（对 §13） | 1.045 | 1.090 | 1.128 | 1.473 | 1.786 | 1.447 | 1.318 |
+
+  8 个 wave 读同样的 A 行，这些重复的读没有被 L1 合并掉，A 的流量成了 8 倍。
+
+### 14.3 拆解：慢在每个 wave 的循环上，不在 wave 的个数上
+
+GateUp kernel，S = 1，K = 4096，32 个 expert（`scale_k.py`，12 轮，µs；后三行只测时间，结果是错的）：
+
+| 版本 | 各轮中位数的中位数 | 最小 |
+|---|---|---|
+| §13：4 个 wave 计算，wave 4–7 一开始就结束 | 124.7–125.4 | 122.3–123.6 |
+| 同上，但 wave 4–7 留下来，只执行每个 K block 的 barrier | 124.7–125.4 | 123.1–123.2 |
+| 8 个 wave 都计算 | 136.3–139.1 | 134.0–135.0 |
+| 8 个 wave 都计算，去掉 A 的拷贝（global load 和 LDS 写） | 130.9–131.2 | 128.0–128.7 |
+| 再去掉 A 的 LDS 读 | 130.5（另一次多数轮在慢档，快档的轮 129.5–133.8） | 128.4–129.5 |
+
+- wave 留着不花时间。
+- 8 个 wave 的 A 拷贝花 5%（每个 wave 每个 K block 2 条 load、2 条 LDS 写，而 16 行的 A 只有 2 KiB）；A 的 LDS 读
+  不到 0.5%。
+- A 完全不花指令时，8 个 wave 计算仍比 4 个 wave（含 A 的全部开销）慢 4.6%：每个 wave 自己的循环（B 的发射、等待、
+  scale、标量、barrier）翻了倍。
+- 所以小 S 时计算的 wave 不能多于 4 个；另外 4 个 wave 可以承担不在计算循环里的工作。
+
+### 14.4 分工：wave 0–3 计算，wave 4–7 搬 A
+
+- A 的拷贝（global → 暂存寄存器 → LDS）交给 wave 4–7；计算 wave 的循环只剩 B 的 load、LDS 读、MFMA / FMA 和一个
+  barrier。搬 A 的 wave 每个 K block ⌈S/2⌉ 条 A 的 load、1 条 scale 的 load、同样多的 LDS 写和一个 barrier。
+- 计算 wave 不再需要 A 的暂存寄存器（S = 8 时约 45 个 VGPR）。retire 再改成成对的（一个 pair 的 MFMA 下面 retire
+  前一个 pair，与 BM256 相同）：partial 从 32 降到 16 VGPR，scale 从 8 降到 2。S = 7、8 的 4 组于是放得下：GateUp
+  250、Down 246 VGPR，无 spill（13.2 的 "S = 7、8 用 4 组会 spill" 是 A 的暂存在同一个 wave 里时的结论）。
+- 结果（尾 block 用默认策略、只算有 route 的 slice）：
+
+  | 路由 T | §13 µs | 分工 µs | 比值 |
+  |---|---|---|---|
+  | 256 ep_uniform | 210.8 | 210.9 | 1.004（0.998 / 0.994） |
+  | 512 ep_uniform | 214.8 | 215.8 | 1.001（1.005 / 1.007） |
+  | 1024 ep_uniform | 251.4 | 231.0 | 0.981（0.893 / 0.930） |
+  | 2048 ep_uniform | 288.6 | 285.3 | 0.985（0.990 / 0.986） |
+  | 2048 random | 290.2 | 287.6 | 0.986（0.995 / 0.977） |
+  | 4096 ep_uniform | 379.6 | 376.8 | 0.991（0.985 / 1.018） |
+  | 4096 random | 484.7 | 483.1 | 0.986（0.997 / 1.001） |
+  | 8192 random | 707.8 | 725.2 | 1.027（1.022 / 1.045） |
+  | 9216 ep_uniform | 778.9 | 696.8 | 0.896（0.879 / 0.891） |
+  | 12288 ep_uniform | 804.6 | 801.3 | 0.996（0.984 / 1.018） |
+  | 12288 random | 876.5 | 867.1 | 0.989（1.000 / 0.971） |
+  | 16384 random | 1062.3 | 1052.3 | 0.990（0.992 / 0.991） |
+
+  - T ≤ 4096 与 §13 持平或快 1–2%。
+  - 12288 ep（尾 block 128 行）追平了 128 行 LDS 流水线：S = 8 现在是 4 个 wave × 4 组。
+  - 只剩 8192 random 慢 2–3%。
+
+### 14.5 尾 block 算几个 slice
+
+尾 block 至少算的 slice 数（默认策略；两次运行，比值对 §13）：
+
+| 路由 T | 1（只算有 route 的） | 4 | 6 | 8（0–127 行） |
+|---|---|---|---|---|
+| 8192 random（尾 block 3–37 行） | 1.019、1.027 | 1.011、1.005 | 1.001 | 0.996、0.990 |
+| 9216 ep_uniform（32 行） | 0.897、0.896 | 0.931、0.957 | 1.005 | 1.002、1.011 |
+| 12288 ep_uniform（128 行） | 0.996 | 0.987 | 0.993 | 0.989 |
+| 12288 random（101–128 行） | 0.989 | 0.993 | 0.992 | 1.000 |
+| 16384 random（5–34 行） | 0.990 | 0.983 | – | 0.993 |
+
+- 尾 block 与同一个 expert 的 BM256 任务读同样的权重。它算的 slice 越少、跑得越快，与那些任务在 K 上的距离越大，
+  权重被取两遍。
+  - 8192 random 的时间由 BM256 任务最多的那个 XCD 决定（13.8）：尾 block 省下的计算帮不上它，多出来的流量却拖慢
+    它。8 个 slice 时 GateUp 比 §13 快 1–2%。
+  - 9216 ep 每个 XCD 的尾 block 一样多，省下的计算直接缩短时间（−10%）。
+- 没有一个 slice 数在所有点上最快。按"不能有回退"取 8：工作量和节奏与 128 行 LDS 流水线相同，五个点都不慢；放弃的
+  是 9216 ep 这类负载上的 4–10%。尾 block 因此只有一份 K 循环（8 个 slice，默认策略），GateUp 仍写 0–127 行。
+- 尾 block 的 Down epilogue 跳过没有 route 的 slice（每个 slice 一个 uniform 分支）：9216 ep 的 Down 段 0.985（不跳
+  0.995），8192 random 的 Down 段 1.017（不跳 1.002）。没有稳定的收益，没有采用。
+
+### 14.6 结果
+
+相对 §13，路径 µs（GPU6：T ≤ 4096；GPU4：T ≥ 6144；第一次 16 轮；第二次 T ≤ 1024 为 40 轮、其余 24 轮且两个版本的
+先后与第一次相反）：
+
+| 路由 T | 有哪些 block | 第一次：§13 / 现在 | 比值 | 第二次：§13 / 现在 | 比值 |
+|---|---|---|---|---|---|
+| 256 ep_uniform | 小（S = 1） | 211.2 / 212.0 | 1.002（0.998 / 1.003） | 212.4 / 211.3 | 0.988（0.993 / 0.996） |
+| 256 random | 小 | – | – | 212.4 / 211.1 | 1.000（1.001 / 0.997） |
+| 512 ep_uniform | 小（S = 1） | 217.4 / 215.0 | 0.985（0.993 / 0.985） | 215.8 / 214.4 | 0.996（0.991 / 1.000） |
+| 512 random | 小 | – | – | 221.4 / 221.9 | 1.006（0.999 / 1.010） |
+| 1024 ep_uniform | 小（S = 2） | 227.0 / 239.0 | 1.007（1.060 / 1.031） | 233.2 / 231.5 | 0.982（0.970 / 0.982） |
+| 1024 random | 小 | 252.1 / 254.1 | 1.007（1.011 / 1.060） | 252.5 / 250.6 | 0.986（0.993 / 0.988） |
+| 2048 ep_uniform | 小（S = 4） | 286.0 / 285.1 | 0.993（1.001 / 0.997） | – | – |
+| 2048 random | 小 | 289.9 / 285.0 | 0.980（0.980 / 0.980） | – | – |
+| 4096 ep_uniform | 小（S = 8） | 382.5 / 370.7 | 0.961（0.964 / 0.993） | – | – |
+| 4096 random | 大 + 小 | 490.2 / 484.0 | 0.990（0.982 / 0.994） | – | – |
+| 6144 ep_uniform | 大 | – | – | 518.8 / 520.3 | 1.000（1.005 / 1.005） |
+| 6144 random | 大 | 528.8 / 530.7 | 1.008（1.005 / 1.007） | – | – |
+| 8192 ep_uniform | 大 | 557.4 / 551.1 | 0.991（0.988 / 0.995） | – | – |
+| 8192 random | 大 + 尾 | 705.9 / 700.1 | 0.992（0.986 / 1.002） | 703.4 / 696.7 | 0.990（0.983 / 1.002） |
+| 9216 ep_uniform | 大 + 尾 | 764.0 / 771.8 | 1.002（1.003 / 1.022） | 781.7 / 776.0 | 0.999（0.984 / 1.009） |
+| 12288 ep_uniform | 大 + 尾 | 802.0 / 802.0 | 1.002（0.997 / 1.008） | 801.9 / 802.4 | 0.998（0.992 / 1.015） |
+| 12288 random | 大 + 尾 | 876.3 / 872.5 | 0.991（1.001 / 0.988） | 876.0 / 871.2 | 0.991（0.998 / 0.986） |
+| 16384 ep_uniform | 大 | 1009.8 / 999.7 | 0.997（0.990 / 0.992） | – | – |
+| 16384 random | 大 + 尾 | 1069.4 / 1067.3 | 1.001（0.998 / 1.004） | 1067.7 / 1060.7 | 0.996（0.988 / 0.997） |
+
+- 只有大 block 的点（两个版本的 BM256 K 循环逐条相同）是 0.991–1.008：这是比值的噪声。其余的点在 0.961–1.008。
+- 补测的点（GPU4，16 轮；ep_uniform 的四个尾 block 点另测 24 轮）：
+
+  | 路由 T | 尾 block 的行数 | §13 / 现在 µs | 比值 |
+  |---|---|---|---|
+  | 7168 random | 只有 1 个尾 block，9 行 | 554.4 / 549.5 | 0.988（0.990 / 0.992） |
+  | 9216 random | 9–65 | 797.3 / 806.0 | 1.004（1.027 / 0.992） |
+  | 10240 random | 29–93 | 807.7 / 799.3 | 0.988（0.984 / 1.002） |
+  | 11264 random | 66–120 | 842.7 / 844.9 | 1.001（1.007 / 1.009） |
+  | 14336 random | 没有（只有大 block） | 987.0 / 985.3 | 0.998（1.000 / 0.998） |
+  | 9216 ep_uniform（24 轮） | 32 | 775.4 / 773.7 | 1.001（0.994 / 1.009） |
+  | 10240 ep_uniform（16 轮；24 轮） | 64 | 777.2 / 791.2；775.1 / 781.9 | 1.025（1.012 / 1.034）；1.008（0.994 / 1.032） |
+  | 11264 ep_uniform（24 轮） | 96 | 792.6 / 787.6 | 0.992（0.986 / 1.013） |
+  | 12288 ep_uniform（24 轮） | 128 | 808.3 / 803.4 | 0.994（0.989 / 1.006） |
+
+- **ep_uniform 的尾 block 点**（T = 9216 .. 12288：每个 expert 一个满 block 加一个尾 block，任务的一半是尾 block）
+  是唯一 Down 段一致变慢的地方。全部运行（上面两张表，加上 40 轮的 `ep_tails2` 和下面两个实验里的 §13 / 现在）：
+
+  | T | 尾 block 行数 | 运行（轮数） | 路径比值（各次） | GateUp 段 | Down 段 |
+  |---|---|---|---|---|---|
+  | 9216 | 32 | 5（16、24 × 4） | 0.993、0.999、1.001、1.002、1.029 | 0.984–1.017 | 1.009–1.037 |
+  | 9728 | 48 | 1（40） | 1.011 | 0.997 | 1.036 |
+  | 10240 | 64 | 5（16、24 × 3、40） | 1.004、1.005、1.008、1.009、1.025 | 0.990–1.012 | 1.022–1.034 |
+  | 10752 | 80 | 1（40） | 0.996 | 0.987 | 1.025 |
+  | 11264 | 96 | 1（24） | 0.992 | 0.986 | 1.013 |
+  | 12288 | 128 | 5（16、24 × 4） | 0.991、0.993、0.994、0.998、1.002 | 0.986–0.997 | 1.006–1.015 |
+
+  - Down 段慢 1–4%（96、128 行 0.6–1.5%），GateUp 段快约 1%。路径：32–64 行的中位数 1.001–1.011，80–128 行
+    0.992–0.996。40 轮的三个点（10240、9728、10752）Down 段每轮比值的均值 ± 标准误是 1.026 ± 0.007、1.030 ± 0.006、
+    1.026 ± 0.005。
+  - random 的尾 block 点没有这个现象：Down 段在 0.981–1.009，尾 block 同样是 101–128 行的 12288 random 三次运行
+    都是 0.981–0.988。两种路由的差别：ep_uniform 下每个 XCD 的任务构成相同，尾 block 自己的时长直接计入总时间；
+    random 下时间由 BM256 任务最多的 XCD 决定（13.8）。这个解释没有单独验证。
+  - 拆开看（只测时间）：两个版本各做一份"尾 block 的 Down 输出全部屏蔽"的版本（epilogue 里的行偏移在运行时全部
+    变成"不是 route"：BF16 打包、LDS 转置、分支照常执行，store / atomic 一条都不执行）。四个版本同进程交替 24 轮，
+    Down 段每轮差值的均值 ± 标准误（µs）：
+
+    | 尾 block 行数 | 现在 − §13 | 屏蔽后：现在 − §13 | §13：屏蔽省下的 | 现在：屏蔽省下的 |
+    |---|---|---|---|---|
+    | 32（9216） | +8.7 ± 1.8 | +2.8 ± 1.9 | −1.3 ± 1.8 | +4.6 ± 0.9 |
+    | 64（10240） | +5.2 ± 2.2 | +4.2 ± 1.6 | +4.0 ± 2.1 | +5.0 ± 1.3 |
+    | 128（12288） | +1.8 ± 1.6 | +0.8 ± 0.7 | +7.3 ± 1.4 | +8.4 ± 0.9 |
+
+    差别不集中在一处：屏蔽输出之后（K 循环、搬 A、打包）现在的版本仍慢 1–4 µs；真实的 store / atomic 在 64、128 行
+    时比 §13 多约 1 µs（在误差内），32 行时多约 6 µs。各项都在 1–3 个标准误的量级，没有可以单独修掉的一项。
+  - 把 BM128 的 Down epilogue 改成 BM256 的形状（每个 slice 转置一次，每条 store / atomic 2 行 × 128 B；
+    `single_store` 时一条指令里混着的 token 少，按 EP8 下 token 的本卡 route 数分布估算，执行到的 store / atomic
+    约少 20%）：正确性测试通过，机器码上 `single_store` 的尾 block epilogue 从 1551 条变成 2141 条（LLVM 把两个条件
+    生成了嵌套分支），Down 段在五个点（9216、10240、12288、4096 ep_uniform，12288 random）上慢 0.6–2.3%，路径
+    0.995–1.004。没有采用。
+  - 没有再做的：让搬 A 的 wave 分担一半的 store / atomic（跨 wave 交接要多一个 barrier）。上表里 64、128 行时
+    §13 是 8 个 wave 在发、现在是 4 个，差别约 1 µs；32 行时两边都是 4 个 wave 在发，差别反而最大。发 store /
+    atomic 的 wave 数不像是关键。
+- T=1024 第一次运行的中位数（239.0 对 227.0）是功耗档：16 轮里 §13 有 4 轮、新版本有 8 轮在慢档（GateUp 142–148
+  对 126–132 µs）；两档各自比较，新版本不慢（快档 127 对 129，慢档 145 对 145.5）。第二次 40 轮的比值是 0.982。
+- 2048 的两个点和 1024 ep_uniform 再测 40 轮（`recheck2048`）：0.993（0.995 / 0.995）、0.995（0.999 / 0.986）、
+  0.995（0.987 / 0.990）。两个版本落在慢档的轮数相同：2048 ep_uniform 各 33 轮，1024 ep_uniform 各 22 轮（按
+  GateUp 段每轮中位数是否超过最小值的 1.06 倍划分；2048 random 的两档分不清，不列）。
+- 相对 tuned asm（含 sort；GPU1，`bench_moe_small_m_gfx942.py --kernels`，§13 的工作区与当前代码交替各两轮，门限全部
+  通过；每格是两轮全部样本的中位数 µs 和两轮加速比的平均）：
+
+| 路由 | T | §13（`flydsl`） | 现在（`flydsl`） | §13（`flydsl_cleared`） | 现在（`flydsl_cleared`） |
+|---|---|---|---|---|---|
+| ep_uniform | 256 | 213.1（1.227×） | 215.3（1.215×） | 209.1（1.247×） | 208.6（1.252×） |
+| | 512 | 218.2（1.255×） | 219.2（1.181×） | 213.0（1.285×） | 213.1（1.246×） |
+| | 1024 | 236.2（1.193×） | 231.0（1.236×） | 251.0（1.157×） | 249.3（1.201×） |
+| | 2048 | 284.0（1.228×） | 284.6（1.213×） | 279.5（1.227×） | 283.4（1.230×） |
+| | 4096 | 378.9（1.313×） | 372.5（1.332×） | 377.8（1.318×） | 369.7（1.343×） |
+| | 6144 | 520.5（1.343×） | 526.0（1.332×） | 542.2（1.292×） | 544.3（1.288×） |
+| | 8192 | 559.0（1.620×） | 551.2（1.636×） | 587.4（1.542×） | 587.7（1.534×） |
+| | 9216 | 772.7（1.296×） | 781.5（1.282×） | 803.7（1.252×） | 795.1（1.261×） |
+| | 12288 | 797.1（1.590×） | 798.4（1.607×） | 833.2（1.534×） | 829.1（1.554×） |
+| | 16384 | 1002.9（1.568×） | 999.9（1.572×） | 1073.1（1.464×） | 1076.1（1.460×） |
+| random | 256 | 216.3（1.206×） | 216.9（1.211×） | 209.2（1.255×） | 210.2（1.246×） |
+| | 512 | 242.9（1.126×） | 228.1（1.177×） | 212.7（1.271×） | 213.0（1.273×） |
+| | 1024 | 257.8（1.144×） | 252.4（1.177×） | 252.4（1.222×） | 247.9（1.190×） |
+| | 2048 | 288.4（1.285×） | 289.1（1.290×） | 284.1（1.314×） | 283.7（1.312×） |
+| | 4096 | 493.5（1.064×） | 485.3（1.080×） | 480.8（1.093×） | 482.4（1.086×） |
+| | 6144 | 531.7（1.336×） | 534.0（1.341×） | 539.5（1.317×） | 539.8（1.325×） |
+| | 8192 | 716.6（1.224×） | 714.2（1.231×） | 718.7（1.220×） | 716.5（1.228×） |
+| | 9216 | 798.8（1.268×） | 804.4（1.254×） | 801.5（1.261×） | 800.2（1.260×） |
+| | 12288 | 874.7（1.427×） | 870.5（1.435×） | 879.2（1.422×） | 874.9（1.427×） |
+| | 16384 | 1060.7（1.534×） | 1052.1（1.571×） | 1073.9（1.513×） | 1077.1（1.539×） |
+
+  - 现在（`flydsl`）：T ≤ 2048 为 1.18–1.29×，T = 4096 为 1.08–1.33×，T ≥ 6144 为 1.23–1.64×；§13 在同一会话里是
+    1.13–1.29×、1.06–1.31×、1.22–1.62×。
+  - 两个版本路径中位数之比（现在 / §13）在 0.94–1.01 之间。最大的三个点都是 1.011：256 ep_uniform、9216 ep_uniform
+    和只有大 block 的 6144 ep_uniform。
+  - 512 的两格是功耗档：ep_uniform 的 1.181× 对 1.255×（路径中位数 219.2 对 218.2 µs）是新版本第一轮落在慢档
+    （243.0 µs，第二轮 218.5），random 的 228.1 对 242.9 µs 是 §13 的样本多数落在慢档（8 个小轮里 6 个是 240–249 µs，
+    新版本 4 个）。
+  - 输出校验：8 次运行、每次 10 个 T，`flydsl` 和 `flydsl_cleared` 全部 pass。asm 的 `novs_32x256`（T = 256、1024）、
+    `novs_ps_32x256`（T = 512）、`vs_ps_32x256`（T = 512）在 8 次运行中的 6 次里偶发 FAIL（§13 的工作区 3 次、当前
+    代码 3 次），与 §5 记录的 asm 现象相同；tuned asm 仍按时间取最快，不排除这些 kernel。
+
+### 14.7 机器码与验证
+
+- MiMo 形状的 `22_final_isa.s`：GateUp 250、Down 246 VGPR，LDS 64 KiB，SGPR / VGPR spill 0。MFMA 1664 条：BM256
+  256，BM128 的 expert 唯一 block 八个版本 1152，尾 block 一个版本 256。
+- BM256 流水线的 K 循环与 §13 比较（去掉寄存器编号）：GateUp（744 行）、Down（709 行）逐条相同。
+- BM128 计算 wave 的 K 循环（每 2 个 K block）：S = 1 时 GateUp 138、Down 132 条指令（§13 的 4 wave 版本 152 / 145），
+  S = 8 时 707 / 687 条；搬 A 的 wave S = 1 时每个 K block 2 条 load、2 条 LDS 写、1 个 barrier。
+- 测试（51 passed，测试的逻辑没有改动）：尾 block 仍写 0–127 行，`written_rows` 的规则不变；`test_gateup_bm128_equals_bm256`、
+  `test_down_bm128_equals_bm256` 比较 BM128 写的行与 BM256 逐位相同（"ladder" 路由含尾 block 和每个 slice 数）。
+- 审计：`audit_moe_pipeline_gfx942.py` 现在只有两个 kernel 的 BM256 流水线两条，都 PASS，`--self-test` 的改坏版本都被
+  发现。BM128 流水线仍没有接入审计：两类 wave 执行不同的代码，一个 tile 在一个 K block 里只被写或只被读，每个
+  K block 一个 barrier；barrier 次数不配对时 kernel 会挂起，测试会发现。
+
+### 14.8 试过但没有采用的
+
+| 做法 | 结果 |
+|---|---|
+| 所有小 block 走 §13 的 BM128，non-temporal 或默认策略 | 14.1：尾 block 的负载或 T ≤ 2048 慢 4–15% |
+| 8 个 wave 都计算（每个 2 组） | 14.2：T ≤ 1024 慢 4–8%（GateUp 8–11%） |
+| A 也直接进寄存器 | 14.2：S ≥ 2 慢 13–79% |
+| K 循环重排，barrier 放在最后一个 slice 的 MFMA 之前 | 只有 8 wave × 2 组的 S = 8 快约 1% |
+| 尾 block 只算有 route 的 slice，或至少 4、6 个 | 14.5：8192 random 慢 0.5–2.7% |
+| 尾 block 的 Down epilogue 跳过没有 route 的 slice | 14.5：没有稳定的收益 |
+| BM128 的 Down epilogue 用 BM256 的形状（每条 store / atomic 2 行 × 128 B） | 14.6：Down 段慢 0.6–2.3% |
+
+### 14.9 与 merged（8bfd22e）同场重测
+
+13.7、13.8 的对比是 §13 的版本对 merged。这里把当前代码和 8bfd22e 的 merged 路径放进同一个进程重测
+（`ab_inproc.py` 的变体加了路径模式，`NAME=TREE:merged`、`NAME=TREE:cleared`）。
+
+- 三个版本：
+  - **merged**：8bfd22e 的 `fused_moe_a8w8_blockscale_gfx942_mixed`。sort 清零 out，Down 全部 atomic。
+  - **现在**：当前代码的缺省路径（aiter hook 的调用方式）。sort 不清零；T ≤ 2048 入口清零 out、Down 全部 atomic，
+    T > 2048 用 single_store。
+  - **同样的清零方式**：当前代码，sort 清零 out，`out_cleared=True`（Down 全部 atomic）。路径形式与 merged 相同，
+    差别只在 kernel 和任务分配。
+- 两次运行，每个 case 开始时三个版本的输出都对参考校验通过：
+  - 第一次：GPU 6（T ≤ 4096，40 轮）、GPU 4（6144–16384，24 轮）、GPU 5（32768，16 轮），顺序 merged、现在、同样的
+    清零方式。
+  - 第二次：GPU 7（40 轮）、GPU 1（24 轮）、GPU 2（24 轮），顺序 现在、同样的清零方式、merged。
+- 表里的 µs 是第一次运行的路径中位数，比值是各轮配对比值的中位数（第一次、第二次）。T ≤ 1024 的行不同：两个功耗档
+  使配对比值不稳定（第二次运行 512 random 的配对比值是 0.935，同档比较是 1.019–1.025），这些行按档分开比较
+  （`bm128_single/tools/levels.py`），µs 是快档的中位数，比值是两次运行、两个档共四个数的范围。
+
+| T | 路由 | merged µs | 现在 µs | 现在 / merged | 同样的清零方式 / merged | 其中 GateUp 段 | Down 段 |
+|---|---|---|---|---|---|---|---|
+| 256 | ep_uniform | 212.6 | 211.7 | 0.996–1.010 | 0.985–1.000 | 0.963–0.986 | 1.025–1.038 |
+| 256 | random | 211.1 | 211.5 | 1.002–1.031 | 0.990–1.015 | 0.966–0.992 | 1.032–1.052 |
+| 512 | ep_uniform | 215.0 | 213.8 | 0.994–1.025 | 0.987–1.003 | 0.967–0.983 | 1.023–1.036 |
+| 512 | random | 214.8 | 216.5 | 1.008–1.025 | 1.001–1.010 | 0.979–0.995 | 1.034–1.044 |
+| 1024 | ep_uniform | 219.6 | 226.7 | 1.023–1.035 | 1.007–1.017 | 1.002–1.017 | 1.005–1.028 |
+| 1024 | random | 224.6 | 230.0 | 1.024–1.046 | 0.994–1.022 | 0.995–1.013 | 1.005–1.038 |
+| 2048 | ep_uniform | 280.6 | 287.7 | 1.024、1.032 | 1.022、1.021 | 1.034、1.040 | 1.007、0.999 |
+| 2048 | random | 282.0 | 290.9 | 1.034、1.037 | 1.024、1.038 | 1.046、1.066 | 0.997、1.012 |
+| 4096 | ep_uniform | 372.1 | 379.0 | 1.018、1.012 | 1.018、1.037 | 1.010、1.030 | 1.035、1.051 |
+| 4096 | random | 514.1 | 488.7 | 0.954、0.950 | 0.911、0.900 | 0.892、0.884 | 0.913、0.898 |
+| 6144 | ep_uniform | 543.9 | 516.9 | 0.945、0.941 | 0.998、0.996 | 0.998、0.996 | 0.992、0.988 |
+| 6144 | random | 537.3 | 527.2 | 0.981、0.985 | 0.990、0.992 | 0.989、0.989 | 0.989、0.990 |
+| 8192 | ep_uniform | 594.8 | 558.4 | 0.944、0.935 | 0.992、0.991 | 0.990、0.992 | 0.993、0.989 |
+| 8192 | random | 643.7 | 703.7 | 1.095、1.117 | 1.103、1.123 | 1.153、1.178 | 1.057、1.079 |
+| 9216 | ep_uniform | 744.3 | 769.2 | 1.040、1.045 | 1.077、1.058 | 1.104、1.090 | 1.053、1.035 |
+| 9216 | random | 756.9 | 809.0 | 1.074、1.054 | 1.075、1.066 | 1.097、1.080 | 1.057、1.051 |
+| 12288 | ep_uniform | 929.6 | 803.1 | 0.865、0.854 | 0.907、0.891 | 0.888、0.875 | 0.900、0.888 |
+| 12288 | random | 898.4 | 875.4 | 0.975、0.977 | 0.977、0.977 | 0.989、0.985 | 0.956、0.958 |
+| 16384 | ep_uniform | 1082.2 | 1014.8 | 0.936、0.922 | 0.991、0.984 | 0.988、0.983 | 0.995、0.982 |
+| 16384 | random | 1105.8 | 1075.9 | 0.971、0.960 | 0.985、0.978 | 0.991、0.978 | 0.967、0.962 |
+| 32768 | ep_uniform | 1935.4 | 1805.4 | 0.934、0.936 | 1.000、0.996 | 1.001、0.997 | 1.001、0.988 |
+| 32768 | random | 1971.0 | 2001.7 | 1.020、1.015 | 1.033、1.027 | 1.058、1.062 | 0.989、0.987 |
+
+（后两列是"同样的清零方式"对 merged 的 GateUp 段、Down 段比值。）
+
+- 22 个点里，现在的缺省路径 9 个点快 1.5–14.6%，9 个点慢 1.2–11.7%，T = 256、512 的 4 个点在 −0.6% 到 +3.1% 之间。
+- **只有 BM256 任务的负载**（ep_uniform 6144、8192、16384、32768）：同样的清零方式下比值 0.984–1.000，两边跑的是同
+  一条 BM256 流水线。缺省路径快 5.5–7.8% 来自 single_store。
+- **现在更快的**：
+  - ep_uniform 12288（13.5–14.6%，同样的清零方式下 9.3–10.9%）：每个 expert 一个满 block 加一个 128 行的尾 block。
+    merged 把尾 block 作为 pair 任务排在所有 BM256 任务之后，现在让它与同一个 expert 的 BM256 任务一起跑（14.5）；
+    这个差别是不是全部原因没有单独验证。
+  - random 4096（4.6–5.0%，同样的清零方式下 8.9–10.0%）：原因没有查。
+  - random 6144、12288、16384（1.5–4.0%）。
+- **merged 更快的**：
+  - random 8192（9.5–11.7%）：GateUp 段慢 15–18%。各 XCD 的 BM256 任务数不均（13.8）。
+  - 9216（4.0–7.4%）：尾 block 只有 9–65 行（ep_uniform 是 32 行）。merged 的 pair 任务只算有 route 的 slice，现在的
+    尾 block 算满 8 个（14.5 的取舍：只算有 route 的 slice 时 9216 ep_uniform 快 10%，8192 random 慢 2–3%）。
+  - 2048（2.4–3.7%）：GateUp 段慢 3.4–6.6%，Down 段持平。pair 任务两个 N tile 共用一份 A（13.5）。
+  - 1024（2.3–4.6%）：同样的清零方式下是 −0.6% 到 +2.2%，差别主要在路径上的清零。
+  - ep_uniform 4096（1.2–1.8%）：Down 段慢 3.5–5.1%。
+  - random 32768（1.5–2.0%）：GateUp 段慢 6%，原因没有查。
+- **T = 256、512**：同样的清零方式下持平（0.985–1.015）；GateUp 段快 0.5–3.7%，Down 段慢 2.3–5.2%。
+- 13.8 的三行在当前版本上是：random 8192 9.5–11.7%（当时 12%）、1024 2.3–4.6%（3.5–4%）、2048 2.4–3.7%（2–4%）。
+- 两边的 kernel 结构（MiMo 形状的 `22_final_isa.s`，`bm128_single/tools/loops.py`）：
+  - merged：GateUp、Down 各一个 kernel，9 个 K 循环：pair 任务 S = 1..8 各一个（每 2 个 K block 32 × S 条 MFMA）、
+    BM256 一个。MFMA 1408 条，250 VGPR，64 KiB LDS，无 spill。
+  - 现在：GateUp、Down 各一个 kernel，21 个循环：BM128 的 9 个版本（S = 1..8 和尾 block）各一个计算循环和一个搬 A
+    循环（S = 1、2 的搬 A 循环被 LLVM 拆成两段），BM256 一个。MFMA 1664 条，GateUp 250、Down 246 VGPR。
+
+
+### 14.10 各模型形状上与 merged 的对比（EP8，all2all 之后每卡收到的 token）
+
+形状取自各模型 Hugging Face `config.json` 的路由专家，EP8 时每卡本地专家数 = 专家数 / 8：
+
+| 模型 | 专家的 H | I | 专家数 | top-k | merged | 现在 |
+|---|---|---|---|---|---|---|
+| MiMo-V2.6-Flash | 4096 | 2048 | 256 | 8 | 支持 | 支持 |
+| DeepSeek-V4-Flash | 4096 | 2048 | 256 | 6 | 支持 | 支持 |
+| Kimi-K3、Kimi-K3.1-Pro（latent MoE：`routed_expert_hidden_size`） | 3584 | 3072 | 896 | 16 | 支持 | 支持 |
+| Qwen3.8-Flash-Next | 2560 | 640 | 512 | 10 | 不支持：pair 任务要 I 是 256 的倍数、I / 128 是偶数 | 支持 |
+| DeepSeek-V4-Pro | 7168 | 3072 | 384 | 6 | 不支持 | 不支持：GateUp 要 H ≤ 4096（所有 K block 的 B scale 放在一个 VGPR 里） |
+| Qwen3.8-2.4T-A95B | 8192 | 2048 | 512 | 10 | 不支持 | 不支持（同上） |
+
+- 专家权重按 FP8 block-scale（128 × 128）。Kimi 的激活是 `situ`，DeepSeek-V4 的 SwiGLU 带 `swiglu_limit`；这里都按
+  SiLU 算，比较的是形状上的性能。
+- 方法：`ab_inproc.py --shape H,I,TOPK,专家数 --ep 8 --all2all`。T 是每卡 all2all 之前的 token 数：8T 个 token 按
+  路由选专家（random：每个 token 均匀随机选 top-k；balanced：每个专家的 route 数相同），本卡收到其中有本卡 route
+  的 token，本卡 route 数约为 T × top-k。
+- 三个版本：merged（8bfd22e 的 `_mixed`：sort 清零 out，Down 全部 atomic）；现在（缺省路径，这些 token 数都大于
+  2048，用 single_store）；同样的清零方式（现在的 kernel，sort 清零 out、`out_cleared=True`）。
+- 每个模型两次运行（GPU 4–7，各 24 轮；第二次三个版本的顺序反过来），每个 case 开始时各版本的输出都对参考校验
+  通过。µs 是两次的平均，比值是各轮配对比值的中位数（第一次 / 第二次）。"BM256 / 唯一 / 尾 block"是路由给出的
+  sort block 数（尾 block：延续前一个 block 的 expert、至多 128 行）。TFLOPS = 6 × route × I × H / 现在的时间。
+- 数据和工具：[bm128_single/ab/models_*](../experiment/moe_small_m_gfx942/bm128_single/README.md)，
+  `bm128_single/tools/models.py` 由原始数据生成下面的表。
+
+MiMo-V2.6-Flash：
+
+| 每卡 T：路由 | 收到的 token | route | BM256 / 唯一 / 尾 block | merged µs | 现在 µs | 现在 TFLOPS | 现在 / merged | 其中 GateUp、Down 段 | 同样的清零方式 / merged |
+|---|---|---|---|---|---|---|---|---|---|
+| 1024:random | 5415 | 8172 | 32/0/16 | 624 | 689 | 597 | 1.106 / 1.108 | 1.170, 1.027 / 1.172, 1.018 | 1.116 / 1.117 |
+| 2048:random | 10781 | 16249 | 64/0/11 | 1083 | 1047 | 781 | 0.968 / 0.963 | 0.987, 0.918 / 0.986, 0.911 | 0.982 / 0.984 |
+| 3072:random | 16241 | 24539 | 96/0/13 | 1554 | 1516 | 815 | 0.971 / 0.976 | 1.012, 0.906 / 1.016, 0.910 | 0.985 / 0.994 |
+| 4096:random | 21667 | 32644 | 128/0/14 | 1941 | 1969 | 835 | 1.013 / 1.017 | 1.058, 0.950 / 1.065, 0.953 | 1.028 / 1.035 |
+| 1024:balanced | 5376 | 8192 | 32/0/0 | 582 | 565 | 730 | 0.968 / 0.970 | 0.988, 0.907 / 0.988, 0.906 | 0.994 / 0.993 |
+| 2048:balanced | 10752 | 16384 | 64/0/0 | 1051 | 1016 | 811 | 0.967 / 0.965 | 0.994, 0.921 / 0.990, 0.916 | 0.992 / 0.991 |
+| 3072:balanced | 16128 | 24576 | 96/0/0 | 1512 | 1459 | 848 | 0.964 / 0.968 | 0.998, 0.903 / 1.006, 0.901 | 0.991 / 0.995 |
+| 4096:balanced | 21504 | 32768 | 128/0/0 | 1908 | 1843 | 895 | 0.964 / 0.968 | 0.998, 0.907 / 1.002, 0.915 | 0.991 / 0.992 |
+
+DeepSeek-V4-Flash：
+
+| 每卡 T：路由 | 收到的 token | route | BM256 / 唯一 / 尾 block | merged µs | 现在 µs | 现在 TFLOPS | 现在 / merged | 其中 GateUp、Down 段 | 同样的清零方式 / merged |
+|---|---|---|---|---|---|---|---|---|---|
+| 1024:random | 4579 | 6205 | 32/0/0 | 532 | 518 | 603 | 0.971 / 0.981 | 0.987, 0.914 / 0.996, 0.921 | 0.992 / 0.996 |
+| 2048:random | 9032 | 12258 | 47/0/17 | 892 | 880 | 701 | 0.992 / 0.987 | 1.026, 0.940 / 1.017, 0.938 | 1.001 / 0.995 |
+| 3072:random | 13597 | 18428 | 64/0/32 | 1323 | 1212 | 765 | 0.912 / 0.914 | 0.929, 0.880 / 0.928, 0.871 | 0.970 / 0.939 |
+| 4096:random | 18198 | 24548 | 96/0/17 | 1580 | 1539 | 803 | 0.971 / 0.973 | 1.008, 0.913 / 1.014, 0.918 | 0.986 / 0.992 |
+| 1024:balanced | 4544 | 6144 | 32/0/0 | 534 | 522 | 593 | 0.975 / 0.975 | 0.993, 0.913 / 0.996, 0.908 | 1.003 / 0.988 |
+| 2048:balanced | 9088 | 12288 | 32/0/32 | 904 | 809 | 765 | 0.897 / 0.889 | 0.896, 0.864 / 0.886, 0.862 | 0.918 / 0.903 |
+| 3072:balanced | 13632 | 18432 | 64/0/32 | 1247 | 1213 | 765 | 0.975 / 0.973 | 1.016, 0.916 / 1.014, 0.911 | 0.996 / 1.000 |
+| 4096:balanced | 18176 | 24576 | 96/0/0 | 1533 | 1460 | 847 | 0.951 / 0.953 | 1.001, 0.869 / 1.002, 0.874 | 0.991 / 0.990 |
+
+Kimi-K3 / K3.1-Pro：
+
+| 每卡 T：路由 | 收到的 token | route | BM256 / 唯一 / 尾 block | merged µs | 现在 µs | 现在 TFLOPS | 现在 / merged | 其中 GateUp、Down 段 | 同样的清零方式 / merged |
+|---|---|---|---|---|---|---|---|---|---|
+| 1024:random | 7232 | 16406 | 102/10/0 | 2127 | 2119 | 512 | 0.998 / 1.000 | 0.952, 1.062 / 0.960, 1.065 | 0.992 / 0.994 |
+| 2048:random | 14437 | 32672 | 112/0/110 | 3502 | 3579 | 603 | 1.014 / 1.030 | 1.015, 1.016 / 1.023, 1.016 | 0.992 / 0.999 |
+| 3072:random | 21705 | 49135 | 224/0/0 | 4477 | 4436 | 732 | 0.990 / 0.992 | 0.986, 0.995 / 0.989, 0.991 | 0.990 / 0.997 |
+| 4096:random | 28960 | 65556 | 225/0/111 | 5898 | 5699 | 760 | 0.963 / 0.971 | 0.964, 0.960 / 0.973, 0.961 | 0.960 / 0.966 |
+| 1024:balanced | 6729 | 16384 | 112/0/0 | 2212 | 2202 | 491 | 0.994 / 0.994 | 0.987, 0.995 / 0.987, 0.996 | 0.999 / 0.989 |
+| 2048:balanced | 13458 | 32773 | 112/0/112 | 3561 | 3475 | 623 | 0.982 / 0.974 | 0.993, 0.946 / 0.970, 0.968 | 0.977 / 0.971 |
+| 3072:balanced | 20186 | 49152 | 224/0/0 | 4499 | 4471 | 726 | 0.994 / 0.995 | 0.985, 0.995 / 0.986, 0.999 | 0.994 / 0.994 |
+| 4096:balanced | 26917 | 65539 | 224/0/112 | 5911 | 5698 | 760 | 0.965 / 0.961 | 0.972, 0.948 / 0.955, 0.965 | 0.966 / 0.959 |
+
+Qwen3.8-Flash-Next（merged 不支持，基准换成 8bfd22e 的缺省路径：BM256 + 128 行 LDS 流水线，记作 old）：
+
+| 每卡 T：路由 | 收到的 token | route | BM256 / 唯一 / 尾 block | old µs | 现在 µs | 现在 TFLOPS | 现在 / old | 其中 GateUp、Down 段 | 同样的清零方式 / old |
+|---|---|---|---|---|---|---|---|---|---|
+| 1024:random | 6012 | 10246 | 64/0/0 | 352 | 352 | 286 | 1.004 / 0.991 | 1.004, 1.006 / 0.989, 0.994 | 0.991 / 0.983 |
+| 2048:random | 12093 | 20550 | 64/0/64 | 396 | 397 | 509 | 1.004 / 0.999 | 1.000, 1.017 / 1.000, 1.000 | 1.020 / 1.017 |
+| 3072:random | 18191 | 30894 | 128/0/7 | 584 | 582 | 522 | 0.998 / 0.995 | 0.996, 0.998 / 0.993, 1.000 | 1.016 / 1.013 |
+| 4096:random | 24229 | 41030 | 164/0/28 | 694 | 699 | 577 | 1.009 / 1.006 | 1.006, 1.013 / 1.004, 1.011 | 1.037 / 1.035 |
+| 1024:balanced | 5792 | 10240 | 64/0/0 | 356 | 356 | 283 | 1.001 / 1.000 | 1.000, 1.000 / 1.000, 0.999 | 0.989 / 0.980 |
+| 2048:balanced | 11584 | 20480 | 64/0/64 | 397 | 397 | 507 | 1.001 / 1.000 | 0.999, 1.003 / 0.997, 1.004 | 1.020 / 1.014 |
+| 3072:balanced | 17376 | 30720 | 128/0/0 | 593 | 594 | 509 | 0.999 / 1.002 | 1.000, 0.998 / 1.000, 1.001 | 1.015 / 1.020 |
+| 4096:balanced | 23168 | 40960 | 128/0/64 | 644 | 647 | 622 | 1.005 / 1.004 | 1.010, 1.002 / 1.010, 0.999 | 1.041 / 1.041 |
+
+- 两边都支持的三个模型共 24 个点：现在 16 个点快 1.8–11.1%，5 个点相差在 1.3% 以内（Kimi 的 1024、3072 四个点，
+  DeepSeek-V4-Flash 2048 random），merged 3 个点快：MiMo 1024 random 10.6–10.8%，Kimi 2048 random 1.4–3.0%，
+  MiMo 4096 random 1.3–1.7%。两次运行的比值相差都在 1.6% 以内。
+- 现在快的地方：
+  - Down 段：single_store 让 MiMo、DeepSeek-V4-Flash 的 Down 段快 5–14%（MiMo 1024 random 除外，慢 2–3%）；换成
+    同样的清零方式后这些点多数在 0.98–1.00。
+  - 尾 block 多的点：DeepSeek-V4-Flash 2048 balanced（每个专家 384 个 route = 一个满 block 加一个 128 行的尾 block）
+    快 10.3–11.1%，同样的清零方式下仍快 8.2–9.7%；3072 random（32 个尾 block）快 8.6–8.8%（同样的清零方式
+    3.0–6.1%）。与 14.9 的 ep_uniform 12288 是同一种负载。
+- merged 快的地方：
+  - MiMo 1024 random（32 个满 block 加 16 个 1–37 行的尾 block）：GateUp 段慢 17%，与 13.8、14.9 的 random 8192
+    是同一种负载（各 XCD 的 BM256 任务数不均）。
+  - MiMo 4096 random：GateUp 段慢 6%，原因没有单独查。
+  - Kimi 2048 random：同样的清零方式下是 0.992–0.999，差别在路径上的清零方式，不在 kernel。top-16 时每个收到的
+    token 平均有 2.3 个本卡 route，single_store 只省 route 数为 1 的行的清零；推测这是 single_store 在这里不划算
+    的原因，没有验证。
+- Qwen3.8-Flash-Next：现在与 8bfd22e 的缺省路径持平（0.991–1.009）。
+
+
+### 14.11 与最新 aiter 的 MoE 对比（EP8，14.10 的形状和 token 数）
+
+对手是 ROCm/aiter main 的 `4960107ee`（2026-11-30）。它在 `/tmp` 下单独 clone（与 `/sgl-workspace/aiter` 共享 git 对象；
+源码没变的 JIT 模块复用已编译的 `.so`，变了的重新编译），本地的 aiter 分支没有动。
+
+- aiter 在 gfx942 上做 FP8 block-scale MoE 的候选：
+  - 1-stage asm `fmoe_fp8_blockscale_g1u1` 的 10 个 host-sort kernel（vs / novs、ps / psx、32x128 / 32x256 / 64x256）
+    和不指定 kernel 时的默认（"auto"）；
+  - CK 2-stage（stage 1 / stage 2 各 5 个 FP8 block-scale 实例，tile 16 / 32 / 64）；
+  - asm 2-stage 的 stage 1。
+  - aiter 的 FlyDSL gfx942 MoE 只支持不量化、per-token、per-tensor，不在候选里。
+- aiter 的调优表（`tuned_fmoe.csv` 和 `model_configs/`）里没有这四个形状在 EP8 下（本地专家数 32 / 32 / 112 / 64）的
+  FP8 block-scale 行。所以：
+  - **aiter 默认**：`fused_moe` 按 SGLang 在 all2all 之后的调用方式（FP8 激活、按 token 排的 `a1_scale`、
+    `expert_mask`、`num_local_tokens`）跑，查不到调优行，走 1-stage asm 的默认 kernel。
+  - **aiter 调优**：用 aiter 自己的调优工具（`gemm_moe_tune.py`，4 卡）跑这四个形状的 token 档 8192 / 16384 / 32768
+    （`fused_moe` 把收到的 token 数向上取到 2 的幂查表），再用 `AITER_CONFIG_FMOE` 指向结果跑 `fused_moe`。
+    12 行全部选了 1-stage asm：MiMo、DeepSeek-V4-Flash、Kimi 是 `vs_64x256`，Qwen3.8-Flash 是 32x128 的几个变体。
+    调优工具在每一行都报告 2-stage 没有成对的有效结果。为确认这不是漏掉了更快的路径，把 CK 2-stage（tile 64 v3、
+    tile 32）强制写进配置跑了两个点：输出正确，但比调优后的 1-stage asm 慢（MiMo 1024 random：1003、914 对
+    838 µs；4096 balanced：3660、3504 对 2804 µs）。
+  - **aiter 最快 asm**：每个点在同样的输入上把 1-stage asm 的全部 kernel 都测一遍（跳过 aiter 的 `kernel_fits` 不允许的
+    组合），取输出正确的最快一个。这是 1-stage asm 能做到的上限，不依赖调优工具的 token 档和合成路由。
+- 测法同 14.10（`ab_inproc.py --all2all`，同进程交替，24 轮，每个 case 开始时各版本输出都对参考校验通过）。"aiter 调优"
+  与"现在"、merged 在同一次运行里配对；"aiter 默认"和"最快 asm"在另一次运行里，与"现在"配对。µs 是路径中位数：
+  "现在"和 merged 都含 sort（及清零），aiter 是 `fused_moe` 整个调用（含它自己的 sort 和 `a1_scale` 转置），asm 是
+  sort（清零 out）+ kernel。
+
+MiMo-V2.6-Flash：
+
+| 每卡 T：路由 | 现在 µs | merged µs | aiter 调优 µs | 现在 / aiter 调优 | merged / aiter 调优 | aiter 最快 asm µs | 现在 / 最快 asm | aiter 默认 µs |
+|---|---|---|---|---|---|---|---|---|
+| 1024:random | 669 | 611 | 845 | 0.791 | 0.721 | 840 (vs_64x256) | 0.795 | 935 |
+| 2048:random | 1025 | 1065 | 1588 | 0.648 | 0.671 | 1579 (vs_64x256) | 0.652 | 1634 |
+| 3072:random | 1504 | 1533 | 2192 | 0.686 | 0.700 | 2176 (vs_64x256) | 0.692 | 2386 |
+| 4096:random | 1951 | 1918 | 2794 | 0.699 | 0.685 | 2807 (vs_64x256) | 0.697 | 3185 |
+| 1024:balanced | 549 | 564 | 873 | 0.627 | 0.645 | 873 (vs_64x256) | 0.639 | 896 |
+| 2048:balanced | 1000 | 1028 | 1488 | 0.673 | 0.692 | 1476 (vs_64x256) | 0.677 | 1637 |
+| 3072:balanced | 1440 | 1495 | 2227 | 0.647 | 0.672 | 2218 (vs_64x256) | 0.650 | 2398 |
+| 4096:balanced | 1819 | 1878 | 2814 | 0.645 | 0.667 | 2804 (vs_64x256) | 0.651 | 3168 |
+
+DeepSeek-V4-Flash：
+
+| 每卡 T：路由 | 现在 µs | merged µs | aiter 调优 µs | 现在 / aiter 调优 | merged / aiter 调优 | aiter 最快 asm µs | 现在 / 最快 asm | aiter 默认 µs |
+|---|---|---|---|---|---|---|---|---|
+| 1024:random | 508 | 521 | 755 | 0.672 | 0.694 | 720 (novs_32x256) | 0.708 | 731 |
+| 2048:random | 863 | 881 | 1210 | 0.715 | 0.728 | 1199 (vs_64x256) | 0.723 | 1273 |
+| 3072:random | 1191 | 1287 | 1743 | 0.681 | 0.738 | 1743 (vs_64x256) | 0.687 | 1861 |
+| 4096:random | 1518 | 1560 | 2196 | 0.691 | 0.708 | 2195 (vs_64x256) | 0.693 | 2403 |
+| 1024:balanced | 512 | 526 | 674 | 0.761 | 0.785 | 674 (vs_64x256) | 0.761 | 734 |
+| 2048:balanced | 797 | 885 | 1251 | 0.639 | 0.707 | 1253 (vs_64x256) | 0.634 | 1283 |
+| 3072:balanced | 1196 | 1223 | 1699 | 0.704 | 0.721 | 1692 (vs_64x256) | 0.714 | 1860 |
+| 4096:balanced | 1442 | 1503 | 2235 | 0.645 | 0.673 | 2231 (vs_64x256) | 0.646 | 2406 |
+
+Kimi-K3 / K3.1-Pro：
+
+| 每卡 T：路由 | 现在 µs | merged µs | aiter 调优 µs | 现在 / aiter 调优 | merged / aiter 调优 | aiter 最快 asm µs | 现在 / 最快 asm | aiter 默认 µs |
+|---|---|---|---|---|---|---|---|---|
+| 1024:random | 2098 | 2122 | 2798 | 0.751 | 0.759 | 2795 (vs_64x256) | 0.757 | 3487 |
+| 2048:random | 3491 | 3478 | 4391 | 0.797 | 0.791 | 4429 (vs_64x256) | 0.783 | 5784 |
+| 3072:random | 4430 | 4464 | 6209 | 0.713 | 0.719 | 6237 (vs_64x256) | 0.716 | 7933 |
+| 4096:random | 5655 | 5888 | 8005 | 0.706 | 0.735 | 8008 (vs_64x256) | 0.710 | 10019 |
+| 1024:balanced | 2195 | 2206 | 2887 | 0.761 | 0.765 | 2838 (novs_ps_32x256) | 0.777 | 2841 |
+| 2048:balanced | 3445 | 3522 | 4420 | 0.780 | 0.796 | 4467 (vs_64x256) | 0.778 | 5517 |
+| 3072:balanced | 4464 | 4489 | 6041 | 0.739 | 0.743 | 6051 (vs_64x256) | 0.740 | 7677 |
+| 4096:balanced | 5682 | 5894 | 8344 | 0.681 | 0.708 | 8396 (vs_64x256) | 0.681 | 10323 |
+
+Qwen3.8-Flash-Next（merged 不支持）：
+
+| 每卡 T：路由 | 现在 µs | merged µs | aiter 调优 µs | 现在 / aiter 调优 | merged / aiter 调优 | aiter 最快 asm µs | 现在 / 最快 asm | aiter 默认 µs |
+|---|---|---|---|---|---|---|---|---|
+| 1024:random | 335 | – | 532 | 0.629 | – | 525 (novs_32x128) | 0.643 | 530 |
+| 2048:random | 373 | – | 921 | 0.405 | – | 858 (vs_32x128) | 0.433 | 925 |
+| 3072:random | 537 | – | 1133 | 0.474 | – | 1122 (auto) | 0.477 | 1124 |
+| 4096:random | 649 | – | 1422 | 0.457 | – | 1408 (vs_32x128) | 0.459 | 1422 |
+| 1024:balanced | 337 | – | 507 | 0.665 | – | 495 (novs_32x128) | 0.680 | 511 |
+| 2048:balanced | 373 | – | 839 | 0.444 | – | 838 (novs_ps_32x128) | 0.443 | 848 |
+| 3072:balanced | 538 | – | 1128 | 0.476 | – | 1114 (vs_32x128) | 0.486 | 1097 |
+| 4096:balanced | 600 | – | 1427 | 0.421 | – | 1395 (vs_32x128) | 0.430 | 1405 |
+
+- 现在的版本相对 aiter 调优：MiMo 0.63–0.79（快 1.26–1.59 倍），DeepSeek-V4-Flash 0.64–0.76（1.31–1.56 倍），
+  Kimi-K3 0.68–0.80（1.25–1.47 倍），Qwen3.8-Flash 0.41–0.67（1.50–2.47 倍）。相对每个点最快的 asm kernel 基本相同
+  （0.43–0.80）：调优工具选的就是这个 kernel。
+- merged 相对 aiter 调优：MiMo 0.65–0.72，DeepSeek-V4-Flash 0.67–0.79，Kimi-K3 0.71–0.80。
+- aiter 默认（另一次运行的中位数，只作粗略比较）与调优后相差 −3% 到 +32%：Kimi 差得最多（8 个点里 6 个慢 24–32%），
+  MiMo 慢 3–14%，DeepSeek-V4-Flash 和 Qwen3.8-Flash 在 −3% 到 +10%。
+- 有效算力（6 × route × I × H / 时间）：现在 MiMo 615–907、DeepSeek-V4-Flash 604–858、Kimi-K3 493–766、Qwen3.8-Flash
+  299–671 TFLOPS；aiter 调优 472–588、414–563、375–541、189–284 TFLOPS。Qwen3.8-Flash 差距最大：I = 640 只能用
+  tile N = 128 的 asm kernel。
+- 两边算的是同样的量化格式（FP8 权重、128 × 128 block scale，激活 FP8 按 1 × 128），Down 的输入都是 FP8 的中间结果。

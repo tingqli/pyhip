@@ -1,0 +1,14 @@
+--- a/moe_down_a8w8_blockscale_gfx942_lds.py
++++ b/moe_down_a8w8_blockscale_gfx942_lds.py
+@@ -412,7 +412,10 @@
+                         _rsrc_of(pRouteCounts, num_tokens * 4), out_valid.select(out_token * 4, fx.Int32(OOB_OFFSET))
+                     )
+                     row_offset = row_offset | (routes == 1).select(fx.Int32(1), fx.Int32(0))
+-                token_offsets.append(out_valid.select(row_offset, fx.Int32(-1)))
++                if const_expr(tile_rows == 128):
++                    token_offsets.append((out_valid & (out_token < 0)).select(row_offset, fx.Int32(-1)))
++                else:
++                    token_offsets.append(out_valid.select(row_offset, fx.Int32(-1)))
+             out_base = fx.Int64(fx.ptrtoint(pOut)).ir_value()
+             transpose = wave * (16 * TRANSPOSE_PITCH)
+             write_base = transpose + lane % 16 * TRANSPOSE_PITCH + lane // 16 * 2

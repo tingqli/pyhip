@@ -1,0 +1,32 @@
+--- a/moe_bm128_a8w8_blockscale_gfx942.py
++++ b/moe_bm128_a8w8_blockscale_gfx942.py
+@@ -406,7 +406,7 @@
+             if const_expr(gateup):
+                 gateup_epilogue(S, accum, opaque(tid, f"bm128 epilogue, {tag}"))
+             else:
+-                down_epilogue(S, accum, opaque(tid, f"bm128 epilogue, {tag}"))
++                down_epilogue(S, accum, opaque(tid, f"bm128 epilogue, {tag}"), tag == "shared weights")
+ 
+         def gateup_epilogue(S, accum, tid):
+             """FP8 per (row, 128 columns) of SiLU(gate) * up, through LDS: every dwordx4 store writes 16 B of a row."""
+@@ -479,7 +479,7 @@
+                 aux=ir.IntegerAttr.get(T.i32, 0),
+             )
+ 
+-        def down_epilogue(S, accum, tid):
++        def down_epilogue(S, accum, tid, mask_all=False):
+             """routing weight * row in BF16, through a per-wave LDS transpose per pair of weight groups: 4 rows x 64 B
+             per store / atomic."""
+             lane = tid % 64
+@@ -497,7 +497,10 @@
+                     # Bit 0 marks the token's only local route: a plain store, no other route adds to it.
+                     routes = load_i32(_rsrc_of(ctx.pRouteCounts, num_tokens * 4), valid.select(token * 4, fx.Int32(OOB_OFFSET)))
+                     row_offset = row_offset | (routes == 1).select(fx.Int32(1), fx.Int32(0))
+-                token_offsets.append(valid.select(row_offset, fx.Int32(-1)))
++                if const_expr(mask_all):
++                    token_offsets.append((valid & (token < 0)).select(row_offset, fx.Int32(-1)))
++                else:
++                    token_offsets.append(valid.select(row_offset, fx.Int32(-1)))
+             transpose = wave * (16 * TRANSPOSE_PITCH)
+             write_base = transpose + lane % 16 * TRANSPOSE_PITCH + lane // 16 * 2
+             read_base = transpose + lane // 16 * TRANSPOSE_PITCH + lane % 16

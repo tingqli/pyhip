@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""gfx942 FP8 block-scale MoE Down (GEMM2, BM256 x BN256) on a 4x2 wave grid, A and B staged through LDS.
+"""gfx942 FP8 block-scale MoE Down (GEMM2, BN256) on a 4x2 wave grid, A and B staged through LDS.
 
 out[token] += routing weight * (A2 row @ W2[expert]^T) for every route, added in BF16 with
 global_atomic_pk_add_bf16 into out [tokens, H] (zeroed beforehand). A2 is the sorted-row FP8 output of
@@ -12,6 +12,10 @@ moe_gateup_a8w8_blockscale_gfx942_lds with the operands swapped: A is read for t
 ("held"), B streams one 64-row packet per stage. Each wave transposes its tile through LDS so that one atomic
 covers two rows x 128 contiguous bytes. With single_store, rows of tokens with one local route (route_counts from
 compile_moe_route_counts) are plain stores: nothing else adds to them.
+
+The workgroup picks its pipeline as the GateUp does: a route at the block's row 128 selects this 256-row pipeline
+(BM256); a block without one (at most 128 routes) takes the BM128 pipeline of moe_bm128_a8w8_blockscale_gfx942, which
+reads and adds the 16-row slices GateUp wrote.
 """
 
 import functools
@@ -28,8 +32,10 @@ from flydsl.expr.typing import Vector as Vec
 
 from .gemm_a8w8_blockscale_gfx942_common import pack_bf16x2_rne
 from .helpers import BufferTensor, run_compiled
+from .moe_bm128_a8w8_blockscale_gfx942 import LDS_DWORDS as BM128_LDS_DWORDS
+from .moe_bm128_a8w8_blockscale_gfx942 import compile_moe_bm128
 from .moe_gateup_a8w8_blockscale_gfx942_lds import (
-    OOB_OFFSET, PACKET_DWORDS, PACKET_ROWS, SMALL_M_ROWS, SORT_BLOCK_M, TILE_K, TOKEN_MASK, _lds_dwords,
+    OOB_OFFSET, PACKET_DWORDS, PACKET_ROWS, SMALL_M_ROWS, SORT_BLOCK_M, TILE_K, TOKEN_MASK, _lds_dwords, _rsrc_of,
 )
 
 TILE_N = 256
@@ -59,25 +65,11 @@ def validate_parameters(tokens, hidden_dim, inter_dim, topk, num_experts, capaci
         raise ValueError("buffer byte extents too large: " + ", ".join(over))
 
 
-def _rsrc_of(ptr, num_records_bytes):
-    tensor = fx.rocdl.make_buffer_tensor(
-        fx.make_view(ptr, fx.make_layout(1, 1)), max_size=False, num_records_bytes=num_records_bytes
-    )
-    return fx.rocdl.get_buffer_rsrc(fx.get_iter(tensor))
-
-
 @functools.cache
-def compile_moe_down_a8w8_blockscale_gfx942_lds(hidden_dim, inter_dim, topk, num_experts, single_store=False, merged=None, bm128=False):
-    """single_store: rows of tokens whose route count (pRouteCounts) is 1 are plain stores instead of atomics.
-    bm128: a block with no route at row 128 runs a 128-row pipeline in the same workgroup (A rows 128..255 neither
-    loaded nor multiplied). Same grid and task order as without it.
-    merged: plugin that maps workgroups to tasks itself (merged.task) and runs the blocks with no route at row 128
-    in the same launch (merged.body); see docs/record/moe_small_m_gfx942.md. merged.key (str) must change with the
-    plugin's code: the FlyDSL kernel cache keys on closure scalars and on sources next to this file only."""
+def compile_moe_down_a8w8_blockscale_gfx942_lds(hidden_dim, inter_dim, topk, num_experts, single_store=False):
+    """single_store: rows of tokens whose route count (pRouteCounts) is 1 are plain stores instead of atomics."""
     validate_parameters(1, hidden_dim, inter_dim, topk, num_experts)
-    assert merged is None or not (single_store or bm128)
-    merged_key = None if merged is None else merged.key
-    assert merged_key is None or isinstance(merged_key, str)
+    bm128_task = compile_moe_bm128("down", hidden_dim, inter_dim, topk, num_experts, single_store)
     H, K = hidden_dim, inter_dim
     KB = K // TILE_K
     n_tiles = H // TILE_N
@@ -107,6 +99,7 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(hidden_dim, inter_dim, topk, num
         ab: fx.Array[fx.Int32, 8 * PACKET_DWORDS, 16]
 
     B_BASE = 4 * PACKET_DWORDS
+    assert BM128_LDS_DWORDS <= 8 * PACKET_DWORDS
 
     @flyc.kernel(known_block_size=[512, 1, 1])
     def down_kernel(
@@ -142,54 +135,45 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(hidden_dim, inter_dim, topk, num
         valid_blocks = (valid_rows + (SORT_BLOCK_M - 1)) // SORT_BLOCK_M
         valid_blocks = (valid_blocks < num_blocks).select(valid_blocks, num_blocks)
         lds = fx.SharedAllocator().allocate(SharedTiles).peek()
-        if const_expr(merged is not None):
-            merged_task = merged.task(
-                SimpleNamespace(
-                    pid=pid, tid=tid, valid_blocks=valid_blocks, num_tokens=num_tokens, num_blocks=num_blocks,
-                    pSortedIds=pSortedIds, scan=lds.ab.ptr, big_tiles=n_tiles,
-                )
-            )
-            task = merged_task.block * n_tiles + merged_task.tile
-            active = merged_task.active
-        else:
-            num_tasks = valid_blocks * n_tiles
-            # Hardware deals workgroups round-robin over 8 XCDs: give each XCD a contiguous task
-            # range so the N tiles of a sorted block (same A rows) share one L2.
-            xcd_tasks = (num_tasks + 7) >> 3
-            xcd_slot = pid >> 3
-            task = (pid & 7) * xcd_tasks + xcd_slot
-            active = (xcd_slot < xcd_tasks) & (task < num_tasks)
+        num_tasks = valid_blocks * n_tiles
+        # Hardware deals workgroups round-robin over 8 XCDs: give each XCD a contiguous task
+        # range so the N tiles of a sorted block (same A rows) share one L2.
+        xcd_tasks = (num_tasks + 7) >> 3
+        xcd_slot = pid >> 3
+        task = (pid & 7) * xcd_tasks + xcd_slot
+        active = (xcd_slot < xcd_tasks) & (task < num_tasks)
+        block = task // n_tiles
+        n_tile = task - block * n_tiles
+        sorted_rsrc = _rsrc_of(pSortedIds, num_blocks * (SORT_BLOCK_M * 4))
 
-        def big_body(tile_rows=SORT_BLOCK_M):
-            """The BM256 task `task`; tile_rows=128: the 128-row pipeline (bm128)."""
-            # A packets held per K block; each gives every wave one 16-row M slice.
-            held_packets = tile_rows // PACKET_ROWS
+        def decode(fused):
+            """(token, valid) of a sorted ID."""
+            token = fused & TOKEN_MASK
+            slot = (fused >> 24) & 255
+            return token, (token < num_tokens) & (slot < topk)
+
+        def run_task():
+            """The task's 256 rows through LDS (BM256)."""
+            # The four A packets are held per K block (packet j gives every wave its M slice j); those of the next K
+            # block are loaded in these stages and written to LDS one stage later (two staging slots).
+            a_loads = [[0], [1], [2, 3], []]
             zero = fx.Int32(0).ir_value()
-            sorted_rsrc = _rsrc_of(pSortedIds, num_blocks * (SORT_BLOCK_M * 4))
             weight_rsrc = _rsrc_of(pSortedWeights, num_blocks * (SORT_BLOCK_M * 4))
             a2_rows = num_blocks * SORT_BLOCK_M
-            block = task // n_tiles
-            n_tile = task - block * n_tiles
             expert = uniform(load_i32(_rsrc_of(pExpertIds, num_blocks * 4), block * 4))
 
             def route_ids(rows):
                 return [load_i32(sorted_rsrc, (block * SORT_BLOCK_M + row) * 4) for row in rows]
 
-            def decode(fused):
-                """(token, valid) of a sorted ID."""
-                token = fused & TOKEN_MASK
-                slot = (fused >> 24) & 255
-                return token, (token < num_tokens) & (slot < topk)
-
             # A slice j covers block rows slice_rows[j] + lane % 16, in LDS packet j.
             slice_rows = [j * PACKET_ROWS + wave_m * 16 for j in range_constexpr(m_slices)]
-            lane_rows = [slice_rows[j] + lane % 16 for j in range_constexpr(held_packets)]
+            lane_rows = [slice_rows[j] + lane % 16 for j in range_constexpr(m_slices)]
             copy_row = tid // 8
             copy_col = tid % 8
 
             # A2 row of sorted row r: block * 256 + r.
             a_offsets, sa_offsets = [], []
-            copy_rows = [copy_row + copy_packet * PACKET_ROWS for copy_packet in range_constexpr(held_packets)]
+            copy_rows = [copy_row + copy_packet * PACKET_ROWS for copy_packet in range_constexpr(m_slices)]
             for row, fused in zip(copy_rows, route_ids(copy_rows)):
                 _, a_valid = decode(fused)
                 a_offsets.append(a_valid.select((block * SORT_BLOCK_M + row) * K + copy_col * 16, fx.Int32(OOB_OFFSET)))
@@ -280,11 +264,11 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(hidden_dim, inter_dim, topk, num
             def write_s(packet):
                 lds_view(b_write + (B_BASE + packet * PACKET_DWORDS)).store(s_stage[None, packet].load())
 
-            def write_h(packet, value):
-                lds_view(a_write + packet * PACKET_DWORDS).store(value)
+            def write_h(packet, slot):
+                lds_view(a_write + packet * PACKET_DWORDS).store(h_stage[None, slot].load())
 
             def read_held():
-                for held_index in range_constexpr(held_packets):
+                for held_index in range_constexpr(m_slices):
                     for held_half in range_constexpr(2):
                         held[None, held_index * 2 + held_half].store(read_a_slice(held_index, held_half))
 
@@ -293,7 +277,7 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(hidden_dim, inter_dim, topk, num
 
             def stage_pairs(stage):
                 """(m_slice, [n_slice, n_slice]) of the dequant pairs of a stage, in issue order."""
-                return [(m_slice, [stage * 2, stage * 2 + 1]) for m_slice in range(held_packets)]
+                return [(m_slice, [stage * 2, stage * 2 + 1]) for m_slice in range(m_slices)]
 
             last_pair = stage_pairs(3)[-1]
 
@@ -302,14 +286,10 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(hidden_dim, inter_dim, topk, num
                 k_next = (k_block + 1 < KB).select(k_block + 1, KB - 1)
                 previous = last_pair
                 for stage in range_constexpr(4):
-                    if const_expr(stage == 0):
-                        write_s(3)
-                    else:
-                        write_s(stage - 1)
-                        if const_expr(stage - 1 < held_packets):
-                            write_h(stage - 1, h_stage[None, (stage - 1) % 2].load())
-                        if const_expr(stage == 3 and held_packets == 4):
-                            write_h(3, h_stage[None, 1].load())
+                    # Packets loaded one stage earlier (stage 0: in the last stage of the previous block).
+                    write_s((stage - 1) % 4)
+                    for packet in a_loads[stage - 1]:
+                        write_h(packet, packet % 2)
                     rocdl.sched_barrier(0)
                     if const_expr(stage == 0):
                         read_held()
@@ -320,13 +300,11 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(hidden_dim, inter_dim, topk, num
                     ]
                     rocdl.sched_barrier(0)
                     if const_expr(stage == 0):
-                        for next_j in range_constexpr(held_packets):
+                        for next_j in range_constexpr(m_slices):
                             scale_a[None, (1 - parity) * 4 + next_j].store(load_scale_a(k_next, next_j))
                     load_s(k_next, stage)
-                    if const_expr(stage < min(3, held_packets)):
-                        load_h(k_next, stage, stage % 2)
-                    if const_expr(stage == 2 and held_packets == 4):
-                        load_h(k_next, 3, 1)
+                    for packet in a_loads[stage]:
+                        load_h(k_next, packet, packet % 2)
                     rocdl.sched_barrier(0)
                     rocdl.s_waitcnt(lgkmcnt=0)
                     barrier()
@@ -385,13 +363,13 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(hidden_dim, inter_dim, topk, num
             # Prologue: K block 0 into LDS.
             for pro_packet in range_constexpr(4):
                 load_s(0, pro_packet)
-            for pair_begin in range_constexpr(0, held_packets, 2):
+            for pair_begin in range_constexpr(0, m_slices, 2):
                 for pro_packet in range_constexpr(pair_begin, pair_begin + 2):
                     load_h(0, pro_packet, pro_packet % 2)
                 for pro_packet in range_constexpr(pair_begin, pair_begin + 2):
-                    write_h(pro_packet, h_stage[None, pro_packet % 2].load())
+                    write_h(pro_packet, pro_packet % 2)
                 rocdl.sched_barrier(0)
-            for pro_slice in range_constexpr(held_packets):
+            for pro_slice in range_constexpr(m_slices):
                 scale_a[None, pro_slice].store(load_scale_a(0, pro_slice))
             for pro_packet in range_constexpr(4):
                 write_s(pro_packet)
@@ -439,7 +417,7 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(hidden_dim, inter_dim, topk, num
             finish_k_loop()
             # LLVM does not count the asm atomics: retire every load first so no later vmcnt wait covers them.
             rocdl.s_waitcnt(vmcnt=0)
-            for j in range_constexpr(held_packets):
+            for j in range_constexpr(m_slices):
                 # Atomic i of a group covers rows 2i (lanes 0-31) and 2i + 1 (lanes 32-63) of slice j.
                 row_offsets = [
                     fx.Int32(rocdl.ds_bpermute(T.i32, ((lane // 32 + 2 * i) * 4).ir_value(), token_offsets[j].ir_value()))
@@ -485,34 +463,24 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(hidden_dim, inter_dim, topk, num
                                     has_side_effects=True,
                                 )
 
-        def small_ctx():
-            return SimpleNamespace(
-                pA=pA, pB=pB, pOut=pOut, pScaleOut=pScaleA, pScaleA=pScaleA, pScaleB=pScaleB, pSortedIds=pSortedIds,
-                pSortedWeights=pSortedWeights, pExpertIds=pExpertIds, num_tokens=num_tokens, num_blocks=num_blocks, tid=tid,
-                lds_base=lds.ab.ptr,
-            )
-
-        if const_expr(merged is not None):
-            if active:
-                if merged_task.big:
-                    big_body()
-                else:
-                    merged.body(small_ctx(), merged_task.block, merged_task.tile)
-        elif const_expr(bm128):
-            if active:
-                # Valid routes are a prefix of the block: no route at row 128 leaves rows 128..255 empty.
-                bottom_id = uniform(load_i32(_rsrc_of(pSortedIds, num_blocks * (SORT_BLOCK_M * 4)), ((task // n_tiles) * SORT_BLOCK_M + SMALL_M_ROWS) * 4))
-                if ((bottom_id & TOKEN_MASK) < num_tokens) & (((bottom_id >> 24) & 255) < topk):
-                    big_body()
-                    # Distinct last instructions: SimplifyCFG must not sink the two pipelines' common tail into one
-                    # block (phis of the atomics' SGPR base miscompile).
-                    llvm.inline_asm(None, [], "; bm256 task", "", has_side_effects=True)
-                else:
-                    big_body(SMALL_M_ROWS)
-                    llvm.inline_asm(None, [], "; bm128 task", "", has_side_effects=True)
-        else:
-            if active:
-                big_body()
+        if active:
+            # Routes fill a block from row 0: no route at row 128 leaves rows 128..255 empty.
+            _, has_row_128 = decode(uniform(load_i32(sorted_rsrc, (block * SORT_BLOCK_M + SMALL_M_ROWS) * 4)))
+            # Distinct last instructions: SimplifyCFG must not sink the pipelines' common tail into one block (phis of
+            # the atomics' SGPR base miscompile).
+            if has_row_128:
+                run_task()
+                llvm.inline_asm(None, [], "; bm256 task", "", has_side_effects=True)
+            else:
+                bm128_task(
+                    SimpleNamespace(
+                        pA=pA, pB=pB, pOut=pOut, pScaleA=pScaleA, pScaleB=pScaleB, pSortedIds=pSortedIds,
+                        pSortedWeights=pSortedWeights, pExpertIds=pExpertIds, pRouteCounts=pRouteCounts,
+                        num_tokens=num_tokens, num_blocks=num_blocks, tid=tid, block=block, n_tile=n_tile,
+                        lds=lds.ab.ptr,
+                    )
+                )
+                llvm.inline_asm(None, [], "; bm128 task", "", has_side_effects=True)
 
     @flyc.jit
     def launch(
@@ -530,10 +498,7 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(hidden_dim, inter_dim, topk, num
         num_blocks: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
-        if const_expr(merged_key is not None):
-            grid_x = merged.grid(num_blocks)
-        else:
-            grid_x = (num_blocks * n_tiles + 7) // 8 * 8
+        grid_x = (num_blocks * n_tiles + 7) // 8 * 8
         down_kernel(
             pA, pB, pOut, pScaleA, pScaleB, pSortedIds, pSortedWeights, pExpertIds, pNumValid, pRouteCounts,
             num_tokens, num_blocks,
@@ -670,7 +635,7 @@ def moe_zero_rows(out, counts, num_rows=None):
 
 def moe_down_a8w8_blockscale_gfx942_lds(
     a2, w2, a2_scale_t, w2_scale, sorted_ids, sorted_weights, expert_ids, num_valid_ids, out, topk,
-    zero_out=True, single_store=False, route_counts=None, bm128=False,
+    zero_out=True, single_store=False, route_counts=None,
 ):
     """out [tokens, H] BF16 += routing weight * (a2 row @ w2[expert]^T) for every route, with BF16 atomics.
 
@@ -678,7 +643,8 @@ def moe_down_a8w8_blockscale_gfx942_lds(
     [I/128, blocks * 256]; w2 shuffle_weight(16,16) of [E, H, I] FP8, w2_scale [E, H/128, I/128], sorted_weights
     [blocks * 256] FP32 alongside sorted_ids. zero_out=False keeps out's contents. single_store=True stores the rows
     of single-route tokens instead (route_counts: precomputed moe_route_counts, else computed here) and zero_out
-    then clears only the other rows. bm128: blocks with at most 128 routes run the 128-row pipeline.
+    then clears only the other rows. Of a block with no route at row 128 it reads rows 0..127 if the block
+    continues the previous block's expert, else only its 16-row slices up to the last route.
     """
     tokens = out.shape[0]
     if single_store and route_counts is None:
@@ -696,9 +662,7 @@ def moe_down_a8w8_blockscale_gfx942_lds(
     validate_parameters(tokens, hidden_dim, inter_dim, topk, num_experts, capacity)
     assert sorted_ids.numel() >= capacity and sorted_weights.numel() >= capacity and a2.shape[0] >= capacity
     assert not single_store or route_counts.shape == (tokens,) and route_counts.dtype == torch.int32
-    launch = compile_moe_down_a8w8_blockscale_gfx942_lds(
-        hidden_dim, inter_dim, topk, num_experts, bool(single_store), bm128=bool(bm128)
-    )
+    launch = compile_moe_down_a8w8_blockscale_gfx942_lds(hidden_dim, inter_dim, topk, num_experts, bool(single_store))
     run_compiled(
         launch,
         flyc.from_c_void_p(fx.Int32, a2.data_ptr()),

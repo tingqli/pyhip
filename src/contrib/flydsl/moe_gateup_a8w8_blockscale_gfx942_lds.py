@@ -1,14 +1,24 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""gfx942 FP8 block-scale MoE GateUp (BM256) on a 2x4 wave grid, A and B both staged through LDS.
+"""gfx942 FP8 block-scale MoE GateUp on a 2x4 wave grid, A and B both staged through LDS.
 
 For every sorted row, SiLU(gate) * up (gate and up from one FP8 GEMM) is quantized to FP8 per (row, 128 columns)
 with FP32 scale amax / 240 and written at sorted row block * 256 + row of [blocks * 256, I] (scales
 [I/128, blocks * 256]): the A2 of moe_down_a8w8_blockscale_gfx942_lds. B is aiter shuffle_weight(16,16) of
 [E, 2I, K] (gate rows, then up rows); scales are FP32: A [K/128, tokens], B [E, 2I/128, K/128]. Sorted IDs are
 (slot << 24) | token as from aiter moe_sorting(256); padding rows use an invalid token or slot, and blocks past
-ceil(num_valid_ids[0] / 256) are never read, so sort buffers may keep spare capacity. Per K128 block, A rows
+ceil(num_valid_ids[0] / 256) are never read, so sort buffers may keep spare capacity.
+
+One workgroup runs one N tile (128 gate + 128 up columns) of one 256-row sorted block and picks its pipeline from
+the block's row 128 (the sort packs a block's routes from row 0):
+- a route at row 128: the 256-row pipeline of this file (BM256);
+- no route at row 128 (at most 128 routes): the BM128 pipeline of moe_bm128_a8w8_blockscale_gfx942, which streams
+  the weights straight into VGPRs and computes 16-row slices: those that hold routes, or rows 0..127 of a block
+  that continues the previous block's expert.
+Rows a pipeline does not compute are not written.
+
+BM256: per K128 block, A rows
 are gathered by sorted ID with eight lanes per row (128 B per row per load) into a 32 KiB LDS tile, and the B
 packets gate0, gate1, up0, up1 (64 rows each) fill another 32 KiB. The pipeline follows
 gemm_a8w8_blockscale_gfx942_2x4_lds_pf1: 2 waves along M (128 rows) x 4 along N (32 gate + 32 up columns); B is
@@ -34,7 +44,7 @@ from flydsl.expr.typing import Vector as Vec
 from .helpers import BufferTensor, run_compiled
 
 SORT_BLOCK_M = 256
-# A block with no route at this row holds at most 128 routes (bm128, merged pair tasks).
+# A block with no route at this row holds at most this many routes.
 SMALL_M_ROWS = 128
 TILE_N = 128
 TILE_K = 128
@@ -74,18 +84,21 @@ def _lds_dwords(row, column):
     return row * (TILE_K // 4) + ((row ^ column) & 7) * 4
 
 
+def _rsrc_of(ptr, num_records_bytes):
+    tensor = fx.rocdl.make_buffer_tensor(
+        fx.make_view(ptr, fx.make_layout(1, 1)), max_size=False, num_records_bytes=num_records_bytes
+    )
+    return fx.rocdl.get_buffer_rsrc(fx.get_iter(tensor))
+
+
 @functools.cache
-def compile_moe_gateup_a8w8_blockscale_gfx942_lds(inter_dim, hidden_dim, topk, num_experts, merged=None, bm128=False):
-    """bm128: a block with no route at row 128 runs a 128-row pipeline in the same workgroup (two stages per K block,
-    no loads, MFMAs or stores for rows 128..255, which are not written). Same grid and task order as without it.
-    merged: plugin that maps workgroups to tasks itself (merged.task) and runs the blocks with no route at row 128
-    in the same launch (merged.body); see docs/record/moe_small_m_gfx942.md. merged.key (str) must change with the
-    plugin's code: the FlyDSL kernel cache keys on closure scalars and on sources next to this file only.
-    """
+def compile_moe_gateup_a8w8_blockscale_gfx942_lds(inter_dim, hidden_dim, topk, num_experts):
+    # Imported here: the BM128 module takes this module's constants.
+    from .moe_bm128_a8w8_blockscale_gfx942 import LDS_DWORDS as BM128_LDS_DWORDS
+    from .moe_bm128_a8w8_blockscale_gfx942 import compile_moe_bm128
+
     validate_parameters(1, inter_dim, hidden_dim, topk, num_experts)
-    assert merged is None or not bm128
-    merged_key = None if merged is None else merged.key
-    assert merged_key is None or isinstance(merged_key, str)
+    bm128_task = compile_moe_bm128("gateup", inter_dim, hidden_dim, topk, num_experts)
     I, K = inter_dim, hidden_dim
     KB = K // TILE_K
     assert 2 * KB <= 64, "B scales of all K blocks must fit in one VGPR (hidden_dim <= 4096)"
@@ -111,6 +124,7 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(inter_dim, hidden_dim, topk, n
         ab: fx.Array[fx.Int32, 8 * PACKET_DWORDS, 16]
 
     B_BASE = 4 * PACKET_DWORDS
+    assert BM128_LDS_DWORDS <= 8 * PACKET_DWORDS
     # Per-row |x| maxima of each wave along N, 4 dwords per row after the FP8 tile (A area).
     ROW_MAX_BASE = B_BASE
     col_waves = 4
@@ -137,12 +151,6 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(inter_dim, hidden_dim, topk, n
         wave_n = fx.Int32(rocdl.readfirstlane(T.i32, (wave % 4).ir_value()))
         pid = fx.Int32(fx.block_idx.x)
 
-        def rsrc_of(ptr, num_records_bytes):
-            tensor = fx.rocdl.make_buffer_tensor(
-                fx.make_view(ptr, fx.make_layout(1, 1)), max_size=False, num_records_bytes=num_records_bytes
-            )
-            return fx.rocdl.get_buffer_rsrc(fx.get_iter(tensor))
-
         def load_i32(rsrc, voffset):
             zero = fx.Int32(0).ir_value()
             return fx.Int32(rocdl.raw_ptr_buffer_load(T.i32, rsrc, fx.Int32(voffset).ir_value(), zero, zero))
@@ -150,44 +158,37 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(inter_dim, hidden_dim, topk, n
         def uniform(value):
             return fx.Int32(rocdl.readfirstlane(T.i32, value.ir_value()))
 
-        valid_rows = uniform(load_i32(rsrc_of(pNumValid, 4), 0))
+        valid_rows = uniform(load_i32(_rsrc_of(pNumValid, 4), 0))
         valid_blocks = (valid_rows + (SORT_BLOCK_M - 1)) // SORT_BLOCK_M
         valid_blocks = (valid_blocks < num_blocks).select(valid_blocks, num_blocks)
         lds = fx.SharedAllocator().allocate(SharedTiles).peek()
-        if const_expr(merged is not None):
-            merged_task = merged.task(
-                SimpleNamespace(
-                    pid=pid, tid=tid, valid_blocks=valid_blocks, num_tokens=num_tokens, num_blocks=num_blocks,
-                    pSortedIds=pSortedIds, scan=lds.ab.ptr, big_tiles=n_tiles,
-                )
-            )
-            task = merged_task.block * n_tiles + merged_task.tile
-            active = merged_task.active
-        else:
-            num_tasks = valid_blocks * n_tiles
-            # Hardware deals workgroups round-robin over 8 XCDs: give each XCD a contiguous task
-            # range so the N tiles of a sorted block (same A rows) share one L2.
-            chunk = (num_tasks + 7) >> 3
-            xcd_slot = pid >> 3
-            task = (pid & 7) * chunk + xcd_slot
-            active = (xcd_slot < chunk) & (task < num_tasks)
+        num_tasks = valid_blocks * n_tiles
+        # Hardware deals workgroups round-robin over 8 XCDs: give each XCD a contiguous task
+        # range so the N tiles of a sorted block (same A rows) share one L2.
+        chunk = (num_tasks + 7) >> 3
+        xcd_slot = pid >> 3
+        task = (pid & 7) * chunk + xcd_slot
+        active = (xcd_slot < chunk) & (task < num_tasks)
+        block = task // n_tiles
+        n_tile = task - block * n_tiles
+        sorted_rsrc = _rsrc_of(pSortedIds, num_blocks * (SORT_BLOCK_M * 4))
 
-        def big_body(tile_rows=SORT_BLOCK_M):
-            """The BM256 task `task`; tile_rows=128: the 128-row pipeline (bm128)."""
-            # A packets streamed per K block; 16-row M slices per wave.
-            stages = tile_rows // PACKET_ROWS
-            used_slices = m_slices * tile_rows // SORT_BLOCK_M
-            sorted_rsrc = rsrc_of(pSortedIds, num_blocks * (SORT_BLOCK_M * 4))
-            expert_rsrc = rsrc_of(pExpertIds, num_blocks * 4)
+        def decode(fused):
+            """(token, valid) of a sorted ID."""
+            token = fused & TOKEN_MASK
+            slot = (fused >> 24) & 255
+            return token, (token < num_tokens) & (slot < topk)
+
+        def run_task():
+            """The task's 256 rows through LDS (BM256)."""
+            # A packets streamed per K block, one per stage.
+            stages = SORT_BLOCK_M // PACKET_ROWS
+            # B packets of the next K block loaded in each stage, written to LDS one stage later (two staging slots).
+            b_loads = [[0], [1], [2, 3], []]
+            expert_rsrc = _rsrc_of(pExpertIds, num_blocks * 4)
 
             def route_ids(block, rows):
                 return [load_i32(sorted_rsrc, (block * SORT_BLOCK_M + row) * 4) for row in rows]
-
-            def decode(fused):
-                """(token, valid) of a sorted ID."""
-                token = fused & TOKEN_MASK
-                slot = (fused >> 24) & 255
-                return token, (token < num_tokens) & (slot < topk)
 
             # A slice j covers block rows slice_rows[j] + lane % 16, in LDS packet j // 2.
             slice_rows = [j // 2 * PACKET_ROWS + j % 2 * 32 + wave_m * 16 for j in range_constexpr(m_slices)]
@@ -199,7 +200,7 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(inter_dim, hidden_dim, topk, n
                 return [tid // 8 + copy_packet * PACKET_ROWS for copy_packet in range_constexpr(stages)]
 
             def slice_lane_rows():
-                return [slice_rows[j] + tid % 16 for j in range_constexpr(used_slices)]
+                return [slice_rows[j] + tid % 16 for j in range_constexpr(m_slices)]
 
             def task_offsets(a_ids, sa_ids):
                 """A copy and scale_a byte offsets of a block's rows."""
@@ -216,10 +217,10 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(inter_dim, hidden_dim, topk, n
                 fx.make_view(pA, fx.make_layout(1, 1)), max_size=False, num_records_bytes=num_tokens * K
             )
             a_packet = BufferTensor(fx.make_view(fx.get_iter(a_tensor), fx.make_layout(4, 1)))
-            scale_a_rsrc = rsrc_of(pScaleA, num_tokens * (KB * 4))
-            scale_b_rsrc = rsrc_of(pScaleB, num_experts * scale_rows_b * (KB * 4))
-            out_rsrc = rsrc_of(pC, num_blocks * (SORT_BLOCK_M * I))
-            out_scale_rsrc = rsrc_of(pScaleC, num_blocks * (SORT_BLOCK_M * (I // 128) * 4))
+            scale_a_rsrc = _rsrc_of(pScaleA, num_tokens * (KB * 4))
+            scale_b_rsrc = _rsrc_of(pScaleB, num_experts * scale_rows_b * (KB * 4))
+            out_rsrc = _rsrc_of(pC, num_blocks * (SORT_BLOCK_M * I))
+            out_scale_rsrc = _rsrc_of(pScaleC, num_blocks * (SORT_BLOCK_M * (I // 128) * 4))
             zero = fx.Int32(0).ir_value()
 
             def task_scale_b(expert, n_tile):
@@ -291,9 +292,9 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(inter_dim, hidden_dim, topk, n
                 rocdl.s_barrier()
                 rocdl.sched_barrier(0)
 
-            # A stages all packets of the next block, B two slots (bm128: four).
+            # Staging VGPRs: every A packet of the next block, the B packets loaded in one stage.
             s_stage = fx.make_rmem_tensor(fx.make_layout((4, stages), (1, 4)), fx.Int32)
-            h_stage = fx.make_rmem_tensor(fx.make_layout((4, 2 if stages == 4 else 4), (1, 4)), fx.Int32)
+            h_stage = fx.make_rmem_tensor(fx.make_layout((4, 2), (1, 4)), fx.Int32)
             # held column N slice * 2 + half_k for the four B slices of the current block.
             held = fx.make_rmem_tensor(fx.make_layout((4, 8), (1, 4)), fx.Int32)
             # scale_a column (stage parity) * 2 + slice-in-stage.
@@ -308,11 +309,11 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(inter_dim, hidden_dim, topk, n
             def load_h(ops, k_block, packet, slot):
                 h_stage[None, slot].store(ops.load_b(k_block, packet))
 
+            def write_h(packet, slot):
+                lds_view(b_write + (B_BASE + packet * PACKET_DWORDS)).store(h_stage[None, slot].load())
+
             def write_s(packet):
                 lds_view(a_write + packet * PACKET_DWORDS).store(s_stage[None, packet].load())
-
-            def write_h(packet, value):
-                lds_view(b_write + (B_BASE + packet * PACKET_DWORDS)).store(value)
 
             def read_held():
                 for held_index in range_constexpr(4):
@@ -329,18 +330,10 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(inter_dim, hidden_dim, topk, n
                 k_next = (k_block + 1 < KB).select(k_block + 1, KB - 1)
                 previous = last_pair
                 for stage in range_constexpr(stages):
-                    if const_expr(stage == 0):
-                        write_s(stages - 1)
-                    elif const_expr(stages == 4):
-                        write_s(stage - 1)
-                        write_h(stage - 1, h_stage[None, (stage - 1) % 2].load())
-                        if const_expr(stage == 3):
-                            write_h(3, h_stage[None, 1].load())
-                    else:
-                        # bm128: the four B packets of the next block, loaded in stage 0.
-                        write_s(0)
-                        for packet in range_constexpr(4):
-                            write_h(packet, h_stage[None, packet].load())
+                    # Packets loaded one stage earlier (stage 0: in the last stage of the previous block).
+                    write_s((stage - 1) % stages)
+                    for packet in b_loads[stage - 1]:
+                        write_h(packet, packet % 2)
                     rocdl.sched_barrier(0)
                     if const_expr(stage == 0):
                         read_held()
@@ -356,14 +349,8 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(inter_dim, hidden_dim, topk, n
                         else:
                             scale_a[None, next_i].store(ops.load_scale_a(k_next, next_i))
                     load_s(ops, k_next, stage)
-                    if const_expr(stages == 4):
-                        if const_expr(stage < 3):
-                            load_h(ops, k_next, stage, stage % 2)
-                        if const_expr(stage == 2):
-                            load_h(ops, k_next, 3, 1)
-                    elif const_expr(stage == 0):
-                        for packet in range_constexpr(4):
-                            load_h(ops, k_next, packet, packet)
+                    for packet in b_loads[stage]:
+                        load_h(ops, k_next, packet, packet % 2)
                     rocdl.sched_barrier(0)
                     rocdl.s_waitcnt(lgkmcnt=0)
                     barrier()
@@ -463,9 +450,9 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(inter_dim, hidden_dim, topk, n
                         )
                         for gate in range_constexpr(gate_slices)
                     ]
-                    for m_slice in range_constexpr(used_slices)
+                    for m_slice in range_constexpr(m_slices)
                 ]
-                for m_slice in range_constexpr(used_slices):
+                for m_slice in range_constexpr(m_slices):
                     peak = fx.Float32(0.0)
                     for gate_values in values[m_slice]:
                         for value in gate_values:
@@ -480,7 +467,7 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(inter_dim, hidden_dim, topk, n
                         )
                 rocdl.s_waitcnt(lgkmcnt=0)
                 barrier()
-                for m_slice in range_constexpr(used_slices):
+                for m_slice in range_constexpr(m_slices):
                     row = slice_rows[m_slice] + lane % 16
                     amax = row_max(row)
                     # |x| <= amax keeps x * 240 / amax within the FP8 range after rounding.
@@ -495,7 +482,7 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(inter_dim, hidden_dim, topk, n
                         )
                 rocdl.s_waitcnt(lgkmcnt=0)
                 barrier()
-                for part in range_constexpr(tile_rows // 64):
+                for part in range_constexpr(SORT_BLOCK_M // 64):
                     out_row = part * 64 + tid // 8
                     rocdl.raw_ptr_buffer_store(
                         Vec(lds_view(_lds_dwords(out_row, tid % 8)).load()).ir_value(),
@@ -509,13 +496,11 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(inter_dim, hidden_dim, topk, n
                 rocdl.raw_ptr_buffer_store(
                     (row_max(scale_row) * (1.0 / FP8_MAX)).ir_value(),
                     out_scale_rsrc,
-                    (tid < tile_rows).select(scale_offset, fx.Int32(OOB_OFFSET)).ir_value(),
+                    (tid < SORT_BLOCK_M).select(scale_offset, fx.Int32(OOB_OFFSET)).ir_value(),
                     zero,
                     aux=ir.IntegerAttr.get(T.i32, 0),
                 )
 
-            block = task // n_tiles
-            n_tile = task - block * n_tiles
             expert = uniform(load_i32(expert_rsrc, block * 4))
             a_offsets, sa_offsets = task_offsets(route_ids(block, copy_rows()), route_ids(block, slice_lane_rows()))
             ops = task_ops(n_tile, expert, a_offsets, sa_offsets, task_scale_b(expert, n_tile))
@@ -525,7 +510,7 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(inter_dim, hidden_dim, topk, n
                 for pro_packet in range_constexpr(pair_begin, pair_begin + 2):
                     load_h(ops, 0, pro_packet, pro_packet % 2)
                 for pro_packet in range_constexpr(pair_begin, pair_begin + 2):
-                    write_h(pro_packet, h_stage[None, pro_packet % 2].load())
+                    write_h(pro_packet, pro_packet % 2)
                 rocdl.sched_barrier(0)
             for pro_slice in range_constexpr(2):
                 scale_a[None, pro_slice].store(ops.load_scale_a(0, pro_slice))
@@ -535,33 +520,23 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(inter_dim, hidden_dim, topk, n
             k_loop(ops)
             epilogue(block, n_tile)
 
-        def small_ctx():
-            return SimpleNamespace(
-                pA=pA, pB=pB, pOut=pC, pScaleOut=pScaleC, pScaleA=pScaleA, pScaleB=pScaleB, pSortedIds=pSortedIds,
-                pSortedWeights=None, pExpertIds=pExpertIds, num_tokens=num_tokens, num_blocks=num_blocks, tid=tid,
-                lds_base=lds.ab.ptr,
-            )
-
-        if const_expr(merged is not None):
-            if active:
-                if merged_task.big:
-                    big_body()
-                else:
-                    merged.body(small_ctx(), merged_task.block, merged_task.tile)
-        elif const_expr(bm128):
-            if active:
-                # Valid routes are a prefix of the block: no route at row 128 leaves rows 128..255 empty.
-                bottom_id = uniform(load_i32(rsrc_of(pSortedIds, num_blocks * (SORT_BLOCK_M * 4)), ((task // n_tiles) * SORT_BLOCK_M + SMALL_M_ROWS) * 4))
-                if ((bottom_id & TOKEN_MASK) < num_tokens) & (((bottom_id >> 24) & 255) < topk):
-                    big_body()
-                    # Distinct last instructions: SimplifyCFG must not sink the two pipelines' common tail into one block.
-                    llvm.inline_asm(None, [], "; bm256 task", "", has_side_effects=True)
-                else:
-                    big_body(SMALL_M_ROWS)
-                    llvm.inline_asm(None, [], "; bm128 task", "", has_side_effects=True)
-        else:
-            if active:
-                big_body()
+        if active:
+            # Routes fill a block from row 0: no route at row 128 leaves rows 128..255 empty.
+            _, has_row_128 = decode(uniform(load_i32(sorted_rsrc, (block * SORT_BLOCK_M + SMALL_M_ROWS) * 4)))
+            # Distinct last instructions: SimplifyCFG must not sink the pipelines' common tail into one block.
+            # audit_moe_pipeline_gfx942.py splits the ISA into the pipelines at these comments.
+            if has_row_128:
+                run_task()
+                llvm.inline_asm(None, [], "; bm256 task", "", has_side_effects=True)
+            else:
+                bm128_task(
+                    SimpleNamespace(
+                        pA=pA, pB=pB, pOut=pC, pScaleOut=pScaleC, pScaleA=pScaleA, pScaleB=pScaleB, pSortedIds=pSortedIds,
+                        pExpertIds=pExpertIds, num_tokens=num_tokens, num_blocks=num_blocks, tid=tid, block=block,
+                        n_tile=n_tile, lds=lds.ab.ptr,
+                    )
+                )
+                llvm.inline_asm(None, [], "; bm128 task", "", has_side_effects=True)
 
     @flyc.jit
     def launch(
@@ -578,10 +553,7 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(inter_dim, hidden_dim, topk, n
         num_blocks: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
-        if const_expr(merged_key is not None):
-            grid_x = merged.grid(num_blocks)
-        else:
-            grid_x = (num_blocks * n_tiles + 7) // 8 * 8
+        grid_x = (num_blocks * n_tiles + 7) // 8 * 8
         gateup_kernel(
             pA, pB, pC, pScaleC, pScaleA, pScaleB, pSortedIds, pExpertIds, pNumValid, num_tokens, num_blocks,
             value_attrs={"llvm.passthrough": [["target-features", "-packed-fp32-ops"]]},
@@ -596,14 +568,14 @@ def compile_moe_gateup_a8w8_blockscale_gfx942_lds(inter_dim, hidden_dim, topk, n
 
 
 def moe_gateup_a8w8_blockscale_gfx942_lds(
-    a, w1, a_scale_t, w1_scale, sorted_ids, expert_ids, num_valid_ids, out, out_scale_t, topk, bm128=False
+    a, w1, a_scale_t, w1_scale, sorted_ids, expert_ids, num_valid_ids, out, out_scale_t, topk
 ):
     """a[T,K] fp8, w1[E,2I,K] fp8 shuffle_weight(16,16), a_scale_t[K/128,T], w1_scale[E,2I/128,K/128] fp32.
 
     sorted_ids[blocks*256] / expert_ids[blocks] / num_valid_ids[>=1] int32 as from aiter moe_sorting(256);
     out [blocks * 256, I] FP8 receives SiLU(gate) * up of every sorted row, out_scale_t [I/128, blocks * 256] FP32
-    its scales. bm128=True: blocks with at most 128 routes run the 128-row pipeline; their sorted rows 128..255
-    are not written.
+    its scales. A block with no route at row 128 gets rows 0..127 written if it continues the previous block's
+    expert, else only its 16-row slices up to the last route.
     """
     tokens, hidden_dim = a.shape
     num_experts, two_inter, _ = w1.shape
@@ -615,7 +587,7 @@ def moe_gateup_a8w8_blockscale_gfx942_lds(
     assert capacity * inter_dim < OOB_OFFSET, "FP8 output too large for one buffer descriptor"
     validate_parameters(tokens, inter_dim, hidden_dim, topk, num_experts)
     assert sorted_ids.numel() >= capacity
-    launch = compile_moe_gateup_a8w8_blockscale_gfx942_lds(inter_dim, hidden_dim, topk, num_experts, bm128=bool(bm128))
+    launch = compile_moe_gateup_a8w8_blockscale_gfx942_lds(inter_dim, hidden_dim, topk, num_experts)
     run_compiled(
         launch,
         flyc.from_c_void_p(fx.Int32, a.data_ptr()),

@@ -1,0 +1,97 @@
+Start tuning ['gfx942' 304 8192 4096 2048 32 8 'ActivationType.Silu' 'torch.bfloat16'
+stage1 asm tasks is 18, tasks_ck is 20, task_1stage is 12
+Start tuning ['gfx942' 304 16384 4096 2048 32 8 'ActivationType.Silu' 'torch.bfloat16'
+stage1 asm tasks is 36, tasks_ck is 40, task_1stage is 24
+Start tuning ['gfx942' 304 32768 4096 2048 32 8 'ActivationType.Silu' 'torch.bfloat16'
+stage1 asm tasks is 54, tasks_ck is 60, task_1stage is 36
+Start tuning ['gfx942' 304 8192 4096 2048 32 6 'ActivationType.Silu' 'torch.bfloat16'
+stage1 asm tasks is 72, tasks_ck is 80, task_1stage is 48
+Start tuning ['gfx942' 304 16384 4096 2048 32 6 'ActivationType.Silu' 'torch.bfloat16'
+stage1 asm tasks is 90, tasks_ck is 100, task_1stage is 60
+Start tuning ['gfx942' 304 32768 4096 2048 32 6 'ActivationType.Silu' 'torch.bfloat16'
+stage1 asm tasks is 108, tasks_ck is 120, task_1stage is 72
+Start tuning ['gfx942' 304 8192 3584 3072 112 16 'ActivationType.Silu' 'torch.bfloat16'
+stage1 asm tasks is 126, tasks_ck is 140, task_1stage is 84
+Start tuning ['gfx942' 304 16384 3584 3072 112 16 'ActivationType.Silu'
+stage1 asm tasks is 144, tasks_ck is 160, task_1stage is 96
+Start tuning ['gfx942' 304 32768 3584 3072 112 16 'ActivationType.Silu'
+stage1 asm tasks is 162, tasks_ck is 180, task_1stage is 108
+Start tuning ['gfx942' 304 8192 2560 640 64 10 'ActivationType.Silu' 'torch.bfloat16'
+stage1 asm tasks is 180, tasks_ck is 200, task_1stage is 114
+Start tuning ['gfx942' 304 16384 2560 640 64 10 'ActivationType.Silu' 'torch.bfloat16'
+stage1 asm tasks is 198, tasks_ck is 220, task_1stage is 120
+Start tuning ['gfx942' 304 32768 2560 640 64 10 'ActivationType.Silu' 'torch.bfloat16'
+stage1 asm tasks is 216, tasks_ck is 240, task_1stage is 126
+  task 164: stage1 _ZN5aiter59fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_16x256_3tg_pf2E blockM=16 -> crash/error
+  task 165: stage1 _ZN5aiter59fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_16x256_2tg_pf3E blockM=16 -> crash/error
+  task 166: stage1 _ZN5aiter59fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_16x512_2tg_pf2E blockM=16 -> crash/error
+  task 167: stage1 _ZN5aiter55fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_16x512_pf3E blockM=16 -> crash/error
+  task 170: stage1 _ZN5aiter59fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_32x256_2tg_pf2E blockM=32 -> crash/error
+  task 171: stage1 _ZN5aiter59fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_32x256_2tg_pf3E blockM=32 -> crash/error
+  task 172: stage1 _ZN5aiter55fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_32x512_pf2E blockM=32 -> crash/error
+  task 173: stage1 _ZN5aiter55fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_32x512_pf3E blockM=32 -> crash/error
+  task 176: stage1 _ZN5aiter55fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_64x256_pf2E blockM=64 -> crash/error
+  task 177: stage1 _ZN5aiter55fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_64x256_pf3E blockM=64 -> crash/error
+  task 182: stage1 _ZN5aiter59fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_16x256_3tg_pf2E blockM=16 -> crash/error
+  task 183: stage1 _ZN5aiter59fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_16x256_2tg_pf3E blockM=16 -> crash/error
+  task 184: stage1 _ZN5aiter59fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_16x512_2tg_pf2E blockM=16 -> crash/error
+  task 185: stage1 _ZN5aiter55fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_16x512_pf3E blockM=16 -> crash/error
+  task 188: stage1 _ZN5aiter59fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_32x256_2tg_pf2E blockM=32 -> crash/error
+  task 189: stage1 _ZN5aiter59fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_32x256_2tg_pf3E blockM=32 -> crash/error
+  task 190: stage1 _ZN5aiter55fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_32x512_pf2E blockM=32 -> crash/error
+  task 191: stage1 _ZN5aiter55fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_32x512_pf3E blockM=32 -> crash/error
+  task 194: stage1 _ZN5aiter55fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_64x256_pf2E blockM=64 -> crash/error
+  task 195: stage1 _ZN5aiter55fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_64x256_pf3E blockM=64 -> crash/error
+  task 200: stage1 _ZN5aiter59fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_16x256_3tg_pf2E blockM=16 -> crash/error
+  task 201: stage1 _ZN5aiter59fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_16x256_2tg_pf3E blockM=16 -> crash/error
+  task 202: stage1 _ZN5aiter59fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_16x512_2tg_pf2E blockM=16 -> crash/error
+  task 203: stage1 _ZN5aiter55fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_16x512_pf3E blockM=16 -> crash/error
+  task 206: stage1 _ZN5aiter59fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_32x256_2tg_pf2E blockM=32 -> crash/error
+  task 207: stage1 _ZN5aiter59fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_32x256_2tg_pf3E blockM=32 -> crash/error
+  task 208: stage1 _ZN5aiter55fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_32x512_pf2E blockM=32 -> crash/error
+  task 209: stage1 _ZN5aiter55fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_32x512_pf3E blockM=32 -> crash/error
+  task 212: stage1 _ZN5aiter55fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_64x256_pf2E blockM=64 -> crash/error
+  task 213: stage1 _ZN5aiter55fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_64x256_pf3E blockM=64 -> crash/error
+  task 400: stage2 moe_ck2stages_gemm2_256x16x128x256_1x4_MulABScaleExpertWeightA8W8blkscale_v1_Nswizzle0_Quant4_MulRoutedWeight1_F8_F8_B16 blockM=16 -> crash/error
+  task 401: stage2 moe_ck2stages_gemm2_256x16x128x256_1x4_MulABScaleExpertWeightA8W8blkscale_v1_Nswizzle0_Quant4_MulRoutedWeight1_F8_F8_B16 blockM=16 -> crash/error
+  task 420: stage2 moe_ck2stages_gemm2_256x16x128x256_1x4_MulABScaleExpertWeightA8W8blkscale_v1_Nswizzle0_Quant4_MulRoutedWeight1_F8_F8_B16 blockM=16 -> crash/error
+  task 421: stage2 moe_ck2stages_gemm2_256x16x128x256_1x4_MulABScaleExpertWeightA8W8blkscale_v1_Nswizzle0_Quant4_MulRoutedWeight1_F8_F8_B16 blockM=16 -> crash/error
+  task 440: stage2 moe_ck2stages_gemm2_256x16x128x256_1x4_MulABScaleExpertWeightA8W8blkscale_v1_Nswizzle0_Quant4_MulRoutedWeight1_F8_F8_B16 blockM=16 -> crash/error
+  task 441: stage2 moe_ck2stages_gemm2_256x16x128x256_1x4_MulABScaleExpertWeightA8W8blkscale_v1_Nswizzle0_Quant4_MulRoutedWeight1_F8_F8_B16 blockM=16 -> crash/error
+  task 457: asm_1stage _ZN5aiter62fmoe_bf16_a16_blockscaleFp8_g1u1_vs_silu_1tg_emsort_16x128_pf3E blockM=16 -> crash/error
+  task 469: asm_1stage _ZN5aiter62fmoe_bf16_a16_blockscaleFp8_g1u1_vs_silu_1tg_emsort_16x128_pf3E blockM=16 -> crash/error
+  task 481: asm_1stage _ZN5aiter62fmoe_bf16_a16_blockscaleFp8_g1u1_vs_silu_1tg_emsort_16x128_pf3E blockM=16 -> crash/error
+  task 493: asm_1stage _ZN5aiter62fmoe_bf16_a16_blockscaleFp8_g1u1_vs_silu_1tg_emsort_16x128_pf3E blockM=16 -> crash/error
+  task 505: asm_1stage _ZN5aiter62fmoe_bf16_a16_blockscaleFp8_g1u1_vs_silu_1tg_emsort_16x128_pf3E blockM=16 -> crash/error
+  task 517: asm_1stage _ZN5aiter62fmoe_bf16_a16_blockscaleFp8_g1u1_vs_silu_1tg_emsort_16x128_pf3E blockM=16 -> crash/error
+  task 529: asm_1stage _ZN5aiter62fmoe_bf16_a16_blockscaleFp8_g1u1_vs_silu_1tg_emsort_16x128_pf3E blockM=16 -> crash/error
+  task 541: asm_1stage _ZN5aiter62fmoe_bf16_a16_blockscaleFp8_g1u1_vs_silu_1tg_emsort_16x128_pf3E blockM=16 -> crash/error
+  task 553: asm_1stage _ZN5aiter62fmoe_bf16_a16_blockscaleFp8_g1u1_vs_silu_1tg_emsort_16x128_pf3E blockM=16 -> crash/error
+  task 565: asm_1stage _ZN5aiter62fmoe_bf16_a16_blockscaleFp8_g1u1_vs_silu_1tg_emsort_16x128_pf3E blockM=16 -> crash/error
+  task 571: asm_1stage _ZN5aiter62fmoe_bf16_a16_blockscaleFp8_g1u1_vs_silu_1tg_emsort_16x128_pf3E blockM=16 -> crash/error
+  task 577: asm_1stage _ZN5aiter62fmoe_bf16_a16_blockscaleFp8_g1u1_vs_silu_1tg_emsort_16x128_pf3E blockM=16 -> crash/error
+Error: please check errRatio, stage1 and stage2 should be valid together!
+Tuning result for ('gfx942', 304, 8192, 4096, 2048, 32, 8, <ActivationType.Silu: 0>, torch.bfloat16, torch.float8_e4m3fnuz, torch.float8_e4m3fnuz, <QuantType.per_1x128: 4>, 1, 0) is (np.int64(64), '_ZN5aiter43fmoe_bf16_blockscaleFp8_g1u1_vs_silu_64x256E', None, '0.0%', '0.0%', np.int64(1)) 5316.5846 us, 620.42 TFLOPS, 170.4 GB/s
+Error: please check errRatio, stage1 and stage2 should be valid together!
+Tuning result for ('gfx942', 304, 16384, 4096, 2048, 32, 8, <ActivationType.Silu: 0>, torch.bfloat16, torch.float8_e4m3fnuz, torch.float8_e4m3fnuz, <QuantType.per_1x128: 4>, 1, 0) is (np.int64(64), '_ZN5aiter43fmoe_bf16_blockscaleFp8_g1u1_vs_silu_64x256E', None, '0.0%', '0.0%', np.int64(1)) 10467.3005 us, 630.26 TFLOPS, 96.17 GB/s
+Error: please check errRatio, stage1 and stage2 should be valid together!
+Tuning result for ('gfx942', 304, 32768, 4096, 2048, 32, 8, <ActivationType.Silu: 0>, torch.bfloat16, torch.float8_e4m3fnuz, torch.float8_e4m3fnuz, <QuantType.per_1x128: 4>, 1, 0) is (np.int64(64), '_ZN5aiter43fmoe_bf16_blockscaleFp8_g1u1_vs_silu_64x256E', None, '0.0%', '0.0%', np.int64(1)) 19993.4181 us, 659.92 TFLOPS, 60.42 GB/s
+Error: please check errRatio, stage1 and stage2 should be valid together!
+Tuning result for ('gfx942', 304, 8192, 4096, 2048, 32, 6, <ActivationType.Silu: 0>, torch.bfloat16, torch.float8_e4m3fnuz, torch.float8_e4m3fnuz, <QuantType.per_1x128: 4>, 1, 0) is (np.int64(64), '_ZN5aiter43fmoe_bf16_blockscaleFp8_g1u1_vs_silu_64x256E', None, '0.0%', '0.0%', np.int64(1)) 3961.5009 us, 624.49 TFLOPS, 228.69 GB/s
+Error: please check errRatio, stage1 and stage2 should be valid together!
+Tuning result for ('gfx942', 304, 16384, 4096, 2048, 32, 6, <ActivationType.Silu: 0>, torch.bfloat16, torch.float8_e4m3fnuz, torch.float8_e4m3fnuz, <QuantType.per_1x128: 4>, 1, 0) is (np.int64(64), '_ZN5aiter43fmoe_bf16_blockscaleFp8_g1u1_vs_silu_64x256E', None, '0.0%', '0.0%', np.int64(1)) 7685.8936 us, 643.75 TFLOPS, 130.97 GB/s[aiter] processed 1 batches of 1, Processing Status ====> 100.0% tun
+[aiter] ============= Tuning results Summary: ==============
+Error: please check errRatio, stage1 and stage2 should be valid together!
+Tuning result for ('gfx942', 304, 32768, 4096, 2048, 32, 6, <ActivationType.Silu: 0>, torch.bfloat16, torch.float8_e4m3fnuz, torch.float8_e4m3fnuz, <QuantType.per_1x128: 4>, 1, 0) is (np.int64(64), '_ZN5aiter43fmoe_bf16_blockscaleFp8_g1u1_vs_silu_64x256E', None, '0.0%', '0.0%', np.int64(1)) 15694.2238 us, 630.53 TFLOPS, 76.97 GB/s
+Error: please check errRatio, stage1 and stage2 should be valid together!
+Tuning result for ('gfx942', 304, 8192, 3584, 3072, 112, 16, <ActivationType.Silu: 0>, torch.bfloat16, torch.float8_e4m3fnuz, torch.float8_e4m3fnuz, <QuantType.per_1x128: 4>, 1, 0) is (np.int64(64), '_ZN5aiter43fmoe_bf16_blockscaleFp8_g1u1_vs_silu_64x256E', None, '0.0%', '0.0%', np.int64(1)) 14351.0757 us, 603.35 TFLOPS, 263.91 GB/s
+Error: please check errRatio, stage1 and stage2 should be valid together!
+Tuning result for ('gfx942', 304, 16384, 3584, 3072, 112, 16, <ActivationType.Silu: 0>, torch.bfloat16, torch.float8_e4m3fnuz, torch.float8_e4m3fnuz, <QuantType.per_1x128: 4>, 1, 0) is (np.int64(64), '_ZN5aiter43fmoe_bf16_blockscaleFp8_g1u1_vs_silu_64x256E', None, '0.0%', '0.0%', np.int64(1)) 28214.5831 us, 613.77 TFLOPS, 137.36 GB/s
+Error: please check errRatio, stage1 and stage2 should be valid together!
+Tuning result for ('gfx942', 304, 32768, 3584, 3072, 112, 16, <ActivationType.Silu: 0>, torch.bfloat16, torch.float8_e4m3fnuz, torch.float8_e4m3fnuz, <QuantType.per_1x128: 4>, 1, 0) is (np.int64(64), '_ZN5aiter43fmoe_bf16_blockscaleFp8_g1u1_vs_silu_64x256E', None, '0.0%', '0.0%', np.int64(1)) 56637.6245 us, 611.51 TFLOPS, 71.54 GB/s
+Error: please check errRatio, stage1 and stage2 should be valid together!
+Tuning result for ('gfx942', 304, 8192, 2560, 640, 64, 10, <ActivationType.Silu: 0>, torch.bfloat16, torch.float8_e4m3fnuz, torch.float8_e4m3fnuz, <QuantType.per_1x128: 4>, 1, 0) is (np.int64(32), '_ZN5aiter47fmoe_bf16_blockscaleFp8_g1u1_vs_silu_1tg_32x128E', None, '0.0%', '0.0%', np.int64(1)) 2368.4301 us, 340.02 TFLOPS, 159.38 GB/s
+Error: please check errRatio, stage1 and stage2 should be valid together!
+Tuning result for ('gfx942', 304, 16384, 2560, 640, 64, 10, <ActivationType.Silu: 0>, torch.bfloat16, torch.float8_e4m3fnuz, torch.float8_e4m3fnuz, <QuantType.per_1x128: 4>, 1, 0) is (np.int64(32), '_ZN5aiter52fmoe_bf16_blockscaleFp8_g1u1_novs_silu_1tg_ps_32x128E', None, '0.0%', '0.0%', np.int64(1)) 4473.1975 us, 360.06 TFLOPS, 98.45 GB/s
+Error: please check errRatio, stage1 and stage2 should be valid together!
+Tuning result for ('gfx942', 304, 32768, 2560, 640, 64, 10, <ActivationType.Silu: 0>, torch.bfloat16, torch.float8_e4m3fnuz, torch.float8_e4m3fnuz, <QuantType.per_1x128: 4>, 1, 0) is (np.int64(32), '_ZN5aiter49fmoe_bf16_blockscaleFp8_g1u1_novs_silu_1tg_32x128E', None, '0.0%', '0.0%', np.int64(1)) 8807.4092 us, 365.74 TFLOPS, 64.29 GB/s

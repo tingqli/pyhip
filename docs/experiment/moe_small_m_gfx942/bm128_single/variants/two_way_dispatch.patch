@@ -1,0 +1,66 @@
+--- a/moe_gateup_a8w8_blockscale_gfx942_lds.py	2026-11-28 12:38:37.447204422 +0000
++++ b/moe_gateup_a8w8_blockscale_gfx942_lds.py	2026-11-28 12:38:37.571206027 +0000
+@@ -537,22 +537,14 @@
+                 run_task(SORT_BLOCK_M)
+                 llvm.inline_asm(None, [], "; bm256 task", "", has_side_effects=True)
+             else:
+-                # An expert's blocks follow each other. Block 0 loads nothing for its predecessor.
+-                block_experts = _rsrc_of(pExpertIds, num_blocks * 4)
+-                continues_expert = (block > 0) & (uniform(load_i32(block_experts, (block - 1) * 4)) == uniform(load_i32(block_experts, block * 4)))
+-                if continues_expert:
+-                    # The expert's BM256 tasks read the same weights: their pipeline, on 128 rows (module doc).
+-                    run_task(SMALL_M_ROWS)
+-                    llvm.inline_asm(None, [], "; bm128 lds task", "", has_side_effects=True)
+-                else:
+-                    bm128_task(
+-                        SimpleNamespace(
+-                            pA=pA, pB=pB, pOut=pC, pScaleOut=pScaleC, pScaleA=pScaleA, pScaleB=pScaleB, pSortedIds=pSortedIds,
+-                            pExpertIds=pExpertIds, num_tokens=num_tokens, num_blocks=num_blocks, tid=tid, block=block,
+-                            n_tile=n_tile, lds=lds.ab.ptr,
+-                        )
++                bm128_task(
++                    SimpleNamespace(
++                        pA=pA, pB=pB, pOut=pC, pScaleOut=pScaleC, pScaleA=pScaleA, pScaleB=pScaleB, pSortedIds=pSortedIds,
++                        pExpertIds=pExpertIds, num_tokens=num_tokens, num_blocks=num_blocks, tid=tid, block=block,
++                        n_tile=n_tile, lds=lds.ab.ptr,
+                     )
+-                    llvm.inline_asm(None, [], "; bm128 task", "", has_side_effects=True)
++                )
++                llvm.inline_asm(None, [], "; bm128 task", "", has_side_effects=True)
+ 
+     @flyc.jit
+     def launch(
+--- a/moe_down_a8w8_blockscale_gfx942_lds.py	2026-11-28 12:38:37.447204422 +0000
++++ b/moe_down_a8w8_blockscale_gfx942_lds.py	2026-11-28 12:38:37.571206027 +0000
+@@ -476,23 +476,15 @@
+                 run_task(SORT_BLOCK_M)
+                 llvm.inline_asm(None, [], "; bm256 task", "", has_side_effects=True)
+             else:
+-                # An expert's blocks follow each other. Block 0 loads nothing for its predecessor.
+-                block_experts = _rsrc_of(pExpertIds, num_blocks * 4)
+-                continues_expert = (block > 0) & (uniform(load_i32(block_experts, (block - 1) * 4)) == uniform(load_i32(block_experts, block * 4)))
+-                if continues_expert:
+-                    # The expert's BM256 tasks read the same weights: their pipeline, on 128 rows (module doc).
+-                    run_task(SMALL_M_ROWS)
+-                    llvm.inline_asm(None, [], "; bm128 lds task", "", has_side_effects=True)
+-                else:
+-                    bm128_task(
+-                        SimpleNamespace(
+-                            pA=pA, pB=pB, pOut=pOut, pScaleA=pScaleA, pScaleB=pScaleB, pSortedIds=pSortedIds,
+-                            pSortedWeights=pSortedWeights, pExpertIds=pExpertIds, pRouteCounts=pRouteCounts,
+-                            num_tokens=num_tokens, num_blocks=num_blocks, tid=tid, block=block, n_tile=n_tile,
+-                            lds=lds.ab.ptr,
+-                        )
++                bm128_task(
++                    SimpleNamespace(
++                        pA=pA, pB=pB, pOut=pOut, pScaleA=pScaleA, pScaleB=pScaleB, pSortedIds=pSortedIds,
++                        pSortedWeights=pSortedWeights, pExpertIds=pExpertIds, pRouteCounts=pRouteCounts,
++                        num_tokens=num_tokens, num_blocks=num_blocks, tid=tid, block=block, n_tile=n_tile,
++                        lds=lds.ab.ptr,
+                     )
+-                    llvm.inline_asm(None, [], "; bm128 task", "", has_side_effects=True)
++                )
++                llvm.inline_asm(None, [], "; bm128 task", "", has_side_effects=True)
+ 
+     @flyc.jit
+     def launch(

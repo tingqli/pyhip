@@ -1,15 +1,16 @@
-# gfx942 FP8 block-scale MoE GEMM 设计：BM256（含 bm128）与 merged
+# gfx942 FP8 block-scale MoE GEMM 设计：256 行 sort / 任务，kernel 内按 block 选 BM256 / BM128
 
 本文说明 gfx942（MI300X）上两段式 FP8 block-scale MoE（GateUp + Down）的 kernel 设计：tile 怎么切、每个 wave / lane
-算什么、数据从哪里搬到哪里、K 循环每个 stage 做什么、merged 版本怎样在一次 launch 里同时跑大 block 和小 block。
+算什么、数据从哪里搬到哪里、K 循环每个 stage 做什么、每个 workgroup 怎样按 block 的第 128 行在 256 行流水线（BM256）
+和 route ≤ 128 的 block 的流水线（BM128）之间切换。
 目标是读完本文就能重新实现这些 kernel；本文与代码不一致时以代码为准。
 
 | 文件 | 内容 |
 |---|---|
-| [moe_gateup_a8w8_blockscale_gfx942_lds.py](../src/contrib/flydsl/moe_gateup_a8w8_blockscale_gfx942_lds.py) | BM256 GateUp（含 bm128、merged hook），公共常量，`_lds_dwords` |
-| [moe_down_a8w8_blockscale_gfx942_lds.py](../src/contrib/flydsl/moe_down_a8w8_blockscale_gfx942_lds.py) | BM256 Down（含 bm128、single_store、merged hook），`moe_route_counts`，`moe_zero_rows` |
-| [moe_merged_a8w8_blockscale_gfx942.py](../src/contrib/flydsl/moe_merged_a8w8_blockscale_gfx942.py) | merged：任务扫描、pair 任务、`moe_gateup_merged` / `moe_down_merged` |
-| [moe_a8w8_blockscale_gfx942.py](../src/contrib/flydsl/moe_a8w8_blockscale_gfx942.py) | 入口：aiter 路径、sort / mixed 路径 |
+| [moe_gateup_a8w8_blockscale_gfx942_lds.py](../src/contrib/flydsl/moe_gateup_a8w8_blockscale_gfx942_lds.py) | GateUp（BM256 流水线、切换），公共常量，`_lds_dwords` |
+| [moe_down_a8w8_blockscale_gfx942_lds.py](../src/contrib/flydsl/moe_down_a8w8_blockscale_gfx942_lds.py) | Down（BM256 流水线、切换，single_store），`moe_route_counts`，`moe_zero_rows` |
+| [moe_bm128_a8w8_blockscale_gfx942.py](../src/contrib/flydsl/moe_bm128_a8w8_blockscale_gfx942.py) | BM128 流水线（GateUp、Down 各编译一份，§5.1–§5.2） |
+| [moe_a8w8_blockscale_gfx942.py](../src/contrib/flydsl/moe_a8w8_blockscale_gfx942.py) | 入口 `fused_moe_a8w8_blockscale_gfx942`（aiter 调用） |
 
 - 图由 [design_moe_a8w8_blockscale_gfx942/make_figures.py](design_moe_a8w8_blockscale_gfx942/make_figures.py) 生成
   （`python docs/design_moe_a8w8_blockscale_gfx942/make_figures.py`）。
@@ -18,7 +19,7 @@
   [record/moe_small_m_gfx942.md](record/moe_small_m_gfx942.md)。
 - 文中的 "MiMo 形状" 指 MiMo-V2.6-Flash 的一个 EP8 rank：H = 4096、I = 2048、本卡 32 个 expert、top-8。
 
-## 1. 计算、接口与两条路径
+## 1. 计算、接口与路径
 
 ### 1.1 计算
 
@@ -45,27 +46,28 @@ expert e、路由权重 w）：
 | a2_scale_t | [I/128, blocks·256] FP32 | A2 每 (行, 128 列) 的 scale |
 | out | [T, H] BF16 | |
 
-### 1.3 两条路径
+### 1.3 路径
 
-![数据流与两条路径](design_moe_a8w8_blockscale_gfx942/dataflow.png)
+![数据流](design_moe_a8w8_blockscale_gfx942/dataflow.png)
 
-- **aiter 路径** `fused_moe_a8w8_blockscale_gfx942`：
-  - aiter `_fused_moe_impl` 在 `AITER_FMOE_FP8_BLOCKSCALE_FLYDSL=1` 时调用它。
-  - sort 不清零 out（传空的 moe_buf）。
-  - `moe_route_counts` 统计每个 token 的本卡 route 数，`moe_zero_rows` 只清零 route 数 ≠ 1 的行。
-  - GateUp BM256（bm128）→ Down BM256（single_store、bm128）。
-- **sort / mixed 路径** `fused_moe_a8w8_blockscale_gfx942_sort` / `_mixed`：
-  - sort 清零 out（moe_buf = out）。
-  - merged GateUp → merged Down（全部用 BF16 atomic）。
-  - sort block 超过 2048 个（任务扫描的容量）时退回 BM256 + bm128。
+只有一条路径，`fused_moe_a8w8_blockscale_gfx942`：
+
+- aiter `_fused_moe_impl` 在 `AITER_FMOE_FP8_BLOCKSCALE_FLYDSL=1` 时调用它。
+- sort 以 256 行为一个 block，不清零 out（传空的 moe_buf）。
+- out 的清零（§4.4、§6）：
+  - T > 2048（`ATOMIC_TOKENS`）或给了 num_rows：`moe_route_counts` 统计每个 token 的本卡 route 数，`moe_zero_rows`
+    只清零 route 数 ≠ 1 的行，Down 用 single_store。
+  - T ≤ 2048：`out.zero_()`，Down 对所有 route 用 atomic（少两次 launch）。
+- GateUp → Down。两个 kernel 的 grid 都是每个（256 行 block，N tile）一个 workgroup；workgroup 在 kernel 内读 block
+  的第 128 行，是 route 就跑 BM256 流水线，是 padding 就跑 BM128 流水线（§5）。
 
 ### 1.4 参数约束
 
-| | BM256 GateUp | BM256 Down | merged |
-|---|---|---|---|
-| N | I 是 128 的倍数 | H 是 256 的倍数 | GateUp：I 是 256 的倍数；Down：H 是 512 的倍数（一个 pair 任务两个 N tile） |
-| K | H 是 128 的倍数，H ≤ 4096（2·H/128 个 W scale 放进一个 VGPR） | I 是 128 的倍数，I ≤ 8192 | 另要求 K/128 是偶数（K 循环按 2 个 K block 展开） |
-| 其他 | 所有 buffer 的字节数 < 0x7FFF0000（§2.4） | 同左 | 同左，并留 1 MiB 余量；sort block ≤ 2048 |
+| | GateUp | Down |
+|---|---|---|
+| N | I 是 128 的倍数 | H 是 256 的倍数 |
+| K | H 是 128 的倍数，H ≤ 4096（2·H/128 个 W scale 放进一个 VGPR） | I 是 128 的倍数，I ≤ 8192 |
+| 其他 | 所有 buffer 的字节数 < 0x7FFF0000（§2.4） | 同左 |
 
 另外 0 < topk < 256、T < 2²⁴（sorted ID 的编码）。MiMo 形状满足全部约束。
 
@@ -82,8 +84,11 @@ expert e、路由权重 w）：
     空余容量，kernel 不读。
 - 一个 block 的 route 是它 256 行的前缀，所以只读第 128 行就能分类：
   - 是 route：block 有 > 128 个 route，称**大 block**。
-  - 是 padding：block 至多 128 个 route，称**小 block**。
-  - bm128 和 merged 都用这个判断。GateUp 与 Down 读同一张表，分类一致。
+  - 是 padding：block 至多 128 个 route，称**小 block**，走 BM128 流水线。BM128 流水线内部再分两种（同一个 expert
+    的 block 相邻，比较 `expert_ids[b-1]` 与 `expert_ids[b]`）：
+    - expert 唯一的 block（该 expert 的 route ≤ 128）：只算有 route 的 16 行 slice，权重 non-temporal 读入；
+    - expert 的最后一个 block（前面还有它的大 block）：算 0–127 行，权重用默认 cache 策略。
+  - GateUp 与 Down 读同一张表、用同样的判断（§5），分类一致。
 - A2 的行就是 sorted 行：GateUp 把 sorted 行 p 的结果写到 A2[p]、a2_scale_t[:, p]，Down 直接读这一行。一个 block 的
   A2 行是连续的，不用按 [T, topk, I] gather。
 
@@ -128,16 +133,15 @@ expert e、路由权重 w）：
   - 所以 padding 行不需要分支：它们的 A 是 0，MFMA 结果是 0，GateUp 写出 FP8 0 和 scale 0，Down 跳过它们的 atomic。
 - 前提是所有 extent < 0x7FFF0000（`validate_parameters` 检查）。2 GiB 也限制了 sort 容量：MiMo 形状（I = 2048）时
   A2 最多约 104 万行，对应约 13 万个 token（top-8）。
-- BM256 的 W descriptor 从当前 expert、当前 N tile 开始：基址在标量寄存器里加（W + e·N·K + n·TILE_N·K），voffset
+- W descriptor 从当前 expert、当前 N tile 开始：基址在标量寄存器里加（W + e·N·K + n·TILE_N·K），voffset
   只表示 tile 内偏移，soffset 表示 K block。GateUp 的这个 descriptor 覆盖 I + 128 行（gate 行和 I 行之后的 up 行）。
-  pair 任务的 W descriptor 覆盖整个 expert，每组的行偏移放在 soffset 里。
 - A 的 voffset（各行的 token 偏移）每个任务算一次，K block 只改 soffset（128·k）。
 
 ### 2.5 LDS 与 XOR swizzle
 
 ![LDS 布局与 swizzle](design_moe_a8w8_blockscale_gfx942/lds_layout.png)
 
-- BM256 kernel 和 merged kernel 每个 workgroup 用 64 KiB LDS，所以每个 CU 只驻留一个 512 线程的 workgroup
+- 每个 workgroup 用 64 KiB LDS（两条流水线共用），所以每个 CU 只驻留一个 512 线程的 workgroup
   （每个 SIMD 两个 wave）。
 - 一行 128 B（K block 的 128 个 FP8）。16 B chunk c 放在物理槽 (row ^ c) & 7，即
   `_lds_dwords(row, chunk) = 32·row + 4·((row ^ chunk) & 7)`。
@@ -146,18 +150,17 @@ expert e、路由权重 w）：
 
 | 用途 | 位置（字节） | 内容 |
 |---|---|---|
-| BM256 K 循环 | [0, 32K) | A 的 4 个 packet，每个 64 行 × 128 B |
+| K 循环 | [0, 32K) | A 的 4 个 packet，每个 64 行 × 128 B |
 | | [32K, 64K) | B 的 4 个 packet，每个 64 行 × 128 B |
-| BM256 GateUp epilogue | [0, 32K) | FP8 输出 tile 256 行 × 128 B（同样的 swizzle） |
+| GateUp epilogue | [0, 32K) | FP8 输出 tile 256 行 × 128 B（同样的 swizzle） |
 | | [32K, 36K) | 行最大值 rowmax[256][4]（4 个 wave_n） |
-| BM256 Down epilogue | [0, 17K) | 每个 wave 一块 16 行 × 34 dword 的转置区 |
-| merged 任务扫描 | dword 0–8 | 8 个 wave 的计数、选中的 block id |
-| pair GateUp | [0, 16K) | K 循环：A tile 128 行 × 128 B；epilogue：两个 half 的 FP8 tile 各 16 KiB，占 [0, 32K) |
-| | [32K, 36K) | K 循环：A scale（128 个）；epilogue：行最大值 [128][8 个 wave] |
-| pair Down | [0, 16K) | K 循环：A tile；epilogue：8 × 16 × 18 dword 的转置区 |
-| | [16K, 16.5K) | A scale（128 个） |
+| Down epilogue | [0, 17K) | 每个 wave 一块 16 行 × 34 dword 的转置区 |
+| BM128 K 循环 | [0, 16K)、[16K, 32K) | 两个 A tile，各 128 行 × 128 B，K block 交替使用（wave 4–7 写，wave 0–3 读） |
+| | [32K, 33K) | 两个 tile 的 A scale，各 128 个 FP32 |
+| BM128 GateUp epilogue | [0, 16K)、[16K, 18K) | FP8 输出 tile 128 行 × 128 B；rowmax[128][4]（4 个计算 wave） |
+| BM128 Down epilogue | [0, 4.5K) | 每个计算 wave 一块 16 行 × 18 dword 的转置区 |
 
-### 2.6 workgroup 到任务的映射（BM256）
+### 2.6 workgroup 到任务的映射
 
 ![XCD 映射](design_moe_a8w8_blockscale_gfx942/xcd_bm256.png)
 
@@ -166,6 +169,7 @@ expert e、路由权重 w）：
 - **任务**：task = (pid & 7)·chunk + (pid >> 3)，chunk = ⌈valid_blocks·n_tiles / 8⌉；block = task // n_tiles，
   n = task % n_tiles。
   - slot（pid >> 3）≥ chunk 或 task ≥ 任务数的 workgroup 直接退出。
+- sort、grid、任务都以 256 行 block 为单位，与 block 里有多少 route 无关；流水线的选择在任务内部（§5）。
 - 效果：每个 XCD 拿一段连续的任务，同一个 block 的各 N tile（读相同的 A 行）落在同一个 L2。
 
 ## 3. BM256 GateUp（2x4_pf1）
@@ -279,7 +283,8 @@ for k in 0 .. KB-1:
 - barrier 配对（G0、G1 的执行次数、谁多执行一个）；
 - vmcnt / lgkmcnt 覆盖、暂存寄存器的生命周期。
 
-两个 kernel 都 PASS。它画出的 G0 时间线（prologue + 前两个 K block，最终 ISA）：
+两个 kernel 的 BM256 流水线都 PASS；BM128 流水线不在审计范围内（§8）。它画出的 BM256 流水线的 G0 时间线
+（prologue + 前两个 K block，最终 ISA）：
 
 ![GateUp swimlane](moe_pipeline/moe_gateup_2x4_pf1_swimlane.png)
 
@@ -292,12 +297,12 @@ Down 的同类图：[moe_down_4x2_pf1_swimlane.png](moe_pipeline/moe_down_4x2_pf
 |---|---|---|
 | accum | 8 M slice × 4 N slice × 4 f32 | 128 |
 | held B | 4 N slice × 2 K 半 × 4 dword | 32 |
-| A 暂存 s_stage | 4 packet × 4 dword（bm128：2） | 16 |
-| B 暂存 h_stage | 2 × 4 dword（bm128：4 × 4） | 8 / 16 |
+| A 暂存 s_stage | 4 packet × 4 dword | 16 |
+| B 暂存 h_stage | 2 × 4 dword | 8 |
 | 本 stage 的 A | 2 M slice × 2 K 半 × 4 dword | 16 |
 | partial | 2 组 × 2 N slice × 4 f32 | 16 |
 | scale_a、partial_scale、W scale | 4 + 2 + 1 | 7 |
-| 合计（ISA，含地址、偏移） | | 250，无 spill；SGPR 54（bm128 版 72） |
+| 合计（ISA，含地址、偏移；kernel 内各流水线取大） | | 250，无 spill |
 
 ### 3.7 epilogue：SiLU、FP8 量化、经 LDS 写出
 
@@ -316,10 +321,10 @@ Down 的同类图：[moe_down_4x2_pf1_swimlane.png](moe_pipeline/moe_down_4x2_pf
    - 写进 LDS 的 FP8 tile：行、chunk 2·wave_n + s、dword l//16（与 K 循环同样的 swizzle，占 A 区）。
    - `s_waitcnt lgkmcnt(0)`，barrier。
 5. **写出**：
-   - part = 0..3（bm128：0..1）：行 = 64·part + tid//8，chunk = tid%8；`ds_read_b128` 后 `buffer_store_dwordx4` 到
+   - part = 0..3：行 = 64·part + tid//8，chunk = tid%8；`ds_read_b128` 后 `buffer_store_dwordx4` 到
      A2[(256b + 行)·I + 128n + 16·chunk]。
    - 一个 wave 的一条 store 写 8 个完整的 128 B 行。
-6. **scale**：线程 tid < 256（bm128：128）写 a2_scale_t[n][256b + tid] = rowmax(tid) / 240。
+6. **scale**：线程 tid < 256 写 a2_scale_t[n][256b + tid] = rowmax(tid) / 240。
 
 padding 行同样写出：FP8 0、scale 0。
 
@@ -343,7 +348,7 @@ padding 行同样写出：FP8 0、scale 0。
 
 ### 4.2 K 循环
 
-与 GateUp 同一个模板，角色互换：A 驻留、B 流式（上一节图 (c)）。
+与 GateUp 同一个模板，角色互换：A 驻留、B 流式（§3.3 的图 (b)）。
 
 | stage | LDS 写 | LDS 读 | global → 寄存器（K block k+1） | A scale | MFMA |
 |---|---|---|---|---|---|
@@ -356,7 +361,7 @@ padding 行同样写出：FP8 0、scale 0。
 - A scale 提前一整个 K block 读：存进 scale_a[8] 的另一半，用 (K block 奇偶)·4 + M slice 索引。K 循环按两个 K block
   展开，所以这个奇偶是编译期常数。
 - 寄存器：accum 128、held A 32、B 暂存 16、A 暂存 8、本 stage 的 B 16、partial 16、scale_a 8。ISA 合计 246 VGPR，
-  SGPR 58（single_store 61，bm128 65 / 69）。
+  SGPR 65（single_store 69）。
 
 ### 4.3 epilogue：LDS 转置 + BF16 atomic
 
@@ -384,214 +389,144 @@ padding 行同样写出：FP8 0、scale 0。
   EP 接收 buffer 的有效行。
 - route 数 = 1 的行由 Down 的 n_tiles 个 N tile 各 store 一段，整行被完整覆盖，不需要清零。
 - 前提：out 是本 rank 私有的（多个生产者往同一个 buffer 累加时不能用 store）。
+- 代价是 3 次小 launch（清零 counts、统计、清零行，路径上约 10 µs）。T ≤ 2048 时入口改为清零整个 out、Down 对所有
+  route 用 atomic（`single_store=False`）：MiMo 形状的路径快 0–4%；T ≥ 3072 时 single_store 快 2–3%（§6）。
 
-## 5. bm128：BM256 kernel 内的 128 行流水线
+## 5. kernel 内的切换：BM256 与 BM128
 
-![bm128](design_moe_a8w8_blockscale_gfx942/bm128.png)
+![切换与 BM128 任务](design_moe_a8w8_blockscale_gfx942/bm128.png)
 
-- **判断**：任务开始时读 `sorted_ids[256b + 128]`（一次 uniform load）。
-  - 是 route：跑 `big_body()`，即 BM256 流水线。
-  - 是 padding：跑 `big_body(128)`，即 128 行流水线。
-  - grid、workgroup 形状、任务顺序都不变。
-- **GateUp（§3.3 图 (b)）**：
-  - 每个 K block 2 个 stage，只用 A packet 0、1，每个 wave 只算 M slice 0–3。
-  - B 的 4 个 packet 在 stage 0 一起读进 h_stage（4 个槽），stage 1 写进 LDS。
-  - epilogue 只写 0–127 行（Down 不会读其余行）。
-- **Down**：只用 A packet 0、1（stage 0、1 读，stage 1、2 写），每个 stage 只算 M slice 0、1 两个 pair；B 不变，
-  仍是 4 个 stage。
-- **两份代码的结尾**：各放一条内容不同的空 inline asm（`"; bm256 task"` / `"; bm128 task"`）。
-  - 没有它们时，LLVM SimplifyCFG 会把两份 Down epilogue 相同的尾部合并到一个 block。
+sort、grid、workgroup 到任务的映射（§2.6）都以 256 行 block 为单位，不看 block 里有多少 route。切换只在 kernel 末尾，
+GateUp 和 Down 写法相同：
+
+```python
+if active:
+    # route 从第 0 行起连续排列：第 128 行不是 route，128..255 行就都是 padding
+    _, has_row_128 = decode(uniform(load_i32(sorted_rsrc, (block * 256 + 128) * 4)))
+    if has_row_128:
+        run_task()                          # BM256 流水线（§3、§4）
+        inline_asm("; bm256 task")
+    else:
+        bm128_task(ctx)                     # BM128 流水线（§5.1、§5.2）
+        inline_asm("; bm128 task")
+```
+
+- **判断**：每个 workgroup 一次 uniform load 读 `sorted_ids[256b + 128]`，用与其他行相同的 `decode`
+  （token < T 且 slot < topk）判断是不是 route。host 不参与，grid、workgroup 形状、任务顺序都不变。
+- **BM128 只有一条流水线**，8 个 wave 全程参与（§5.1）。流水线内部再按 sort 表定两个编译期参数（同一份 K 循环
+  代码的不同版本，在循环外分支）：
+
+  | block | slice 数 S（每个 16 行） | B 的 cache 策略 |
+  |---|---|---|
+  | expert 唯一的 block（b = 0 或 `expert_ids[b-1] != expert_ids[b]`） | 盖住 route 的最少个数，1..8 | non-temporal |
+  | 延续前一个 block 的 expert（该 expert 的最后一个 block） | 8（0–127 行） | 默认 |
+
+  - expert 唯一的 block：这个 N tile 的权重只有这个任务读，任务时间由权重流量决定。non-temporal 的 load 不占 cache
+    （默认策略下 MiMo 形状的 GateUp 慢 5–20%、Down 慢 3–14%，T = 256 时最多）；MFMA、A 的流量、输出都只到有 route
+    的 slice。
+  - 延续 expert 的 block：同一个 expert 的 BM256 任务读同样的权重。默认策略加上算满 8 个 slice，使它与那些任务
+    的推进速度相近，权重只取一次。改成 non-temporal，或只算有 route 的 slice，在时间由 BM256 任务决定的负载上慢
+    2–5%（[record §14.1、§14.5](record/moe_small_m_gfx942.md)）。与原来这类 block 走的 128 行 LDS 流水线相比，路径
+    时间多次测量的中位数在 0.99–1.01 之间；每个 expert 都有一个满 block 加一个尾 block 的 ep_uniform 负载
+    （T = 9216 .. 12288）上 Down 段慢 1–4%、GateUp 段快约 1%（record §14.6）。
+- **两份代码的结尾**各放一条内容不同的空 inline asm（`"; bm256 task"` / `"; bm128 task"`；BM128 内部各版本也各有
+  一条 `"; bm128 done, ..."`）。
+  - 没有它们时，LLVM SimplifyCFG 会把几份 Down epilogue 相同的尾部合并到一个 block。
   - atomic 的 SGPR 基址（`"s"` 操作数）因此变成存在 VGPR 里的 phi，`v_readfirstlane` 读到被覆盖的值，GPU 访存错误。
+  - 审计工具（§3.5）也用这些注释在 ISA 里切出 BM256 流水线。
+- 机器码（MiMo 形状）：先是公共入口和分支，然后 BM128 流水线（expert 唯一的 block S = 1..8 各一份，延续 expert 的
+  block 一份；每份有计算 wave 和搬 A 的 wave 两段循环）、BM256 流水线。BM256 的 K 循环与只有 LDS 流水线的 kernel
+  相同（寄存器编号除外）。
 
-## 6. merged：一次 launch 跑大 block 和小 block
+### 5.1 BM128 流水线：8 个 wave 的分工
 
-### 6.1 结构
+`compile_moe_bm128(mode, ...)` 返回 `emit(ctx)`，GateUp、Down 各在自己的分支里展开一份。它只用 kernel 64 KiB LDS 的
+前 33 KiB（§2.5）。
 
-- merged kernel 就是 BM256 kernel，只是把 plugin 传给它的 compile 函数：
-  `compile_moe_*_a8w8_blockscale_gfx942_lds(..., merged=merged_plugin(mode, ...))`。
-- plugin 提供四样东西：
-  - `task(ctx)`：返回 (active, big, block, tile)，替代 §2.6 的映射。
-  - `body(ctx, block, pair)`：pair 任务。
-  - `grid(num_blocks)`：grid 大小。
-  - `key`：源码哈希（§6.8）。
-- kernel 主体：
+- **任务的性质**：block 至多 128 个 route，但 N tile 的权重（GateUp 1 MiB、Down 0.5 MiB）与 route 数无关。持续
+  运行时功率在上限（实测 750 W），每个权重字节花的指令和数据搬运越少越快（record §13.1）。所以 B 不经 LDS、直接
+  进寄存器，计算按 16 行的 slice 进行。
+- **wave 0–3 计算**：
+  - 每个 wave 持有 N tile 的 4 组权重行（每组 16 行）。GateUp：2 组 gate + 对应的 2 组 up；Down：连续 64 行。
+  - 每个 wave 算任务的全部 S 个 slice：accumulator 4 组 × S × 4 VGPR（S = 8：128）。
+  - 一次 LDS 读到的 A slice 喂 4 条 MFMA 链。
+- **wave 4–7 搬 A**：
+  - 把 S 个 slice 的 A 行（GateUp：按 token gather；Down：GateUp 写的 sorted 行）和每行的 A scale 从 global 读进
+    暂存寄存器，再写进 LDS。每行 8 个线程（8 × 16 B），256 个线程一条 load 读 32 行，每个 K block ⌈S/2⌉ 条。
+  - K 循环结束后就结束；之后 epilogue 的 `s_barrier` 只等还在运行的 wave。
+- **为什么这样分工**（[record §14](record/moe_small_m_gfx942.md)）：
+  - 8 个 wave 都计算（每个 2 组权重行）时，每个 wave 都要读 A 的 slice、跑自己的循环。MiMo 形状的 GateUp 在
+    1–2 个 slice 的任务上慢 8–11%（路径上 4–8%）；把 A 的拷贝和 LDS 读都去掉之后仍慢 4.6%。
+  - 只陪跑 barrier 的 wave 测不出开销；搬 A 的 wave 每个 K block 只有几条指令。
+  - A 的暂存寄存器不在计算 wave 里，8 个 slice × 4 组才放得进 256 VGPR：所有 S 用同一种布局。
+- **用到的行**（expert 唯一的 block）：每个 wave 读 block 第 0–127 行的 sorted ID（每 lane 2 个），两次 `ballot`
+  得到 64 位掩码，`used_rows` = 最高的 route 行 + 1。S 是盖住 used_rows 的 slice 数，用 if 链选最小的 S。
+- **每个 lane**：B 的一条 load 取 16 B，权重行 l % 16、K 列 64·j + 16·(l // 16) 起的 16 个；A 的 LDS 读取相同的 K
+  （slice 内的行 l % 16）。这正是 `mfma_f32_16x16x32_fp8_fp8` 的两个操作数。
 
-  ```text
-  active, big, block, tile = merged.task(ctx)
-  if active:
-      if big: big_body()                      # BM256 任务 (block, N tile)，与 §3、§4 相同
-      else:   merged.body(ctx, block, tile)   # pair 任务 (block, N tile 2·tile 和 2·tile+1)
-  ```
+### 5.2 BM128 流水线：K 循环与 epilogue
 
-- 两种任务共用 BM256 kernel 的 64 KiB LDS 和 512 个线程；一个 workgroup 只跑一个任务。
-- 资源（ISA，MiMo 形状）：merged GateUp 250 VGPR / 70 SGPR，merged Down 250 VGPR / 69 SGPR，都不 spill。
+![BM128 的一个 K block](design_moe_a8w8_blockscale_gfx942/bm128_kblock.png)
 
-### 6.2 任务表
+- **B 直接进寄存器（计算 wave）**：
+  - `shuffle_weight(16,16)` 里一组 16 行的一个 K block 是连续的 2048 B，每 lane 16 B 的 load 读出来就是 MFMA 的
+    操作数：每个 wave 每个 K block 发 8 条 `buffer_load_dwordx4`（4 组 × 2）。
+  - descriptor 是任务的 N tile（与 BM256 相同），组的行偏移放在 soffset。
+  - 提前一个 K block 发（两个 K block 的寄存器轮换）。不经 LDS，B 的路径上没有 barrier。cache 策略见 §5 的表。
+- **A 经 LDS，双缓冲（wave 4–7 写，wave 0–3 读）**：
+  - A 和 A scale 有两个 LDS tile，K block k 用 tile k % 2。
+  - 搬 A 的 wave 在 K block k：发 A(k+2) 的 global load（进暂存寄存器），把上次暂存的 A(k+1) 写进计算 wave 这个
+    block 不读的那个 tile，然后等在 barrier 上。
+  - 计算 wave 在 slice s 的 MFMA 之前读 slice s+1（MFMA 盖住 LDS 的延迟）。
+  - K block 结尾 8 个 wave 各 `s_waitcnt lgkmcnt(0)` 加一个 `s_barrier`：下一个 block 的 tile 在这之前写完，本
+    block 读过的 tile 在这之后才会被改写。每个 K block 只有这一个 barrier。
+  - padding 行用 OOB 偏移，不访存。
+- **MFMA 与块缩放**：
+  - slice s、权重组 g 的 4 条 MFMA（K128 = 4 × K32）串成一条链，得到这个 K block 的 partial。
+  - 一个 slice 的 4 组分成两个 pair（GateUp：gate 的两组、up 的两组）。一个 pair 的两条链交替发，前一个 pair 的
+    `acc += partial · (scale_a[行] · scale_b)` 放在它们下面（8 条 FMA 对 8 条 MFMA），用 `sched_barrier` 固定这个
+    交错。partial 因此只占 2 个 pair × 2 组 × 4 = 16 VGPR。
+  - 每个元素的运算和顺序与 BM256 相同，所以 GateUp 的输出逐字节相同，Down 每个 route 的值相同。
+- **循环结构**：
+  - 循环体是 2 个 K block（两组 B 寄存器、两个 tile）；K/128 为奇数时第一个 block 提到循环前。计算 wave 和搬 A 的
+    wave 各有一个这样的循环，执行的 barrier 次数相同（prologue 1 个，每个 K block 1 个）。
+  - prologue：搬 A 的 wave 发 A(0)、A(1)，把 A(0) 写进 tile；计算 wave 发 B(0)；一个 barrier。
+  - 循环次数经一条 inline asm 变成不透明的 SGPR：只有一次迭代时 LLVM 会把循环展平，直线代码 spill。
+  - K 循环里没有分支（有分支时 LLVM 的 vmcnt 等待变保守，retire 的 FMA 被挪到 block 之间）。
+- **寄存器**（计算 wave，S = 8）：accumulator 128、两个 K block 的 B 64、partial 16、本 slice 和下一个 slice 的 A
+  16，加上 scale 和地址。ISA 上 GateUp 250（kernel 内各流水线取大）、Down 246 VGPR，无 spill。
+- **GateUp epilogue**（计算 wave）：
+  1. SiLU(gate)·up；每个 wave 求每行在自己那些列上的 |x| 最大值（`ds_bpermute` 在 wave 内合并），lane < 16 写进
+     LDS 的 rowmax[行][wave]；barrier。
+  2. 每行取 4 个计算 wave 的最大值，量化成 FP8（规则同 §3.7），写进 LDS 的 FP8 tile（同样的 XOR swizzle）；barrier。
+  3. 每线程一条 16 B 的 store 写出 A2 的前 16·S 行（其余行偏移越界，不写）和每行的 scale。
+- **Down epilogue**（计算 wave）：路由权重 × 行，舍入到 BF16，经每个 wave 自己的 LDS 转置区（pitch 18 dword）转成
+  按行连续；每个（slice，pair）4 条 store / atomic，每条 4 行 × 64 B。`single_store` 时 route count = 1 的行用
+  `global_store_dword`，其余用 `global_atomic_pk_add_bf16`。
+- **搬 A 的各份代码的下标**取自带注释的不透明 `v_mov`（`"; bm128 feed, N slices"`；epilogue 用
+  `"; bm128 epilogue, N slices"`）：否则 LLVM 把各版本相同的 prologue load 提到分支之前，寄存器跨所有版本的 K 循环
+  存活。
+- GateUp 与 Down 对同一个 block 的判断相同，所以 Down 在每个 block 上只读 GateUp 写过的行。
 
-![merged 任务表](design_moe_a8w8_blockscale_gfx942/merged_tasks.png)
-
-- 大 block 每个 N tile 一个 BM256 任务（n_tiles 个），小 block 每两个相邻 N tile 一个 pair 任务（n_tiles/2 个）。
-- **grid** = 8·(⌈n_tiles·blocks / 8⌉ + 1)，按 sort 容量算。
-- **每个 XCD 的槽**：先放一段连续的 BM256 任务（big_chunk 个槽），再放一段连续的 pair 任务（small_chunk 个槽）：
-  - big_chunk = ⌈n_tiles·#大 block / 8⌉，small_chunk = ⌈(n_tiles/2)·#小 block / 8⌉。
-  - slot = pid >> 3，xcd = pid & 7。
-  - slot < big_chunk：BM256 任务 index = xcd·big_chunk + slot，rank = index // n_tiles（第 rank 个大 block），
-    tile = index % n_tiles。
-  - 否则：pair 任务 index = xcd·small_chunk + (slot − big_chunk)，rank = index // (n_tiles/2)（第 rank 个小 block），
-    pair = index % (n_tiles/2)。
-  - index 超出任务数，或 slot − big_chunk ≥ small_chunk：不活跃。
-- **跳过扫描**：用到的槽数 ⌈a/8⌉ + ⌈b/8⌉ ≤ ⌈(a+b)/8⌉ + 1 ≤ ⌈n_tiles·valid_blocks / 8⌉ + 1。slot 不小于这个界的
-  workgroup 不扫描，直接退出。
-
-![任务扫描](design_moe_a8w8_blockscale_gfx942/merged_scan.png)
-
-每个需要扫描的 workgroup 自己算出全部任务表中属于它的那一项（不需要额外 kernel，也不需要全局原子）：
-
-1. **探测**：线程 t 负责 block 4t .. 4t+3（512 个线程最多 2048 个 block，即 `MAX_BLOCKS`）。
-   - valid_blocks 之后的 block 不发 load（voffset 用 OOB_OFFSET）。
-   - flag = block 的第 128 行是 route；count = 4 个 flag 之和（0..4）。
-2. **wave 内前缀**：count 的 3 个 bit 平面各做一次 ballot。
-   - `mbcnt` 得到更低 lane 的个数，累加成 below（本线程之前的大 block 数）；`popcount` 累加成本 wave 的总数。
-3. **workgroup 内**：lane 0 把本 wave 的总数写进 LDS[wave]；barrier。
-   - big_before = 更低 wave 的总数之和 + below；big_count = 所有 wave 的总数之和。
-4. **算出自己的任务**：按上面的公式得到 big?、rank、tile / pair。
-5. **找 block**：每个线程检查自己的 4 个 block，满足条件的那个把 block id 写进 LDS[8]；barrier。
-   - 大任务：flag 为真，且之前的大 block 数 = rank。
-   - pair 任务：flag 为假，且之前的小 block 数（block − 之前的大 block 数）= rank。
-6. **开始任务**：block = readfirstlane(LDS[8])；再一个 barrier，保证所有 wave 读完扫描字之后任务才改写这块 LDS。
-
-### 6.3 pair 任务的分工
-
-![pair 任务](design_moe_a8w8_blockscale_gfx942/pair_task.png)
-
-- 一个 pair 任务 = 一个小 block（至多 128 个 route）× 两个相邻 N tile（2p、2p+1）。
-  - half h = waves 4h .. 4h+3，算 N tile 2p + h。
-  - 两个 half 共用 A tile 和 barrier。
-- half 内的 wave tw（0..3）持有 4 个 16 行的权重组：
-  - GateUp：g = 0、1 是 gate 行 n·128 + 32·tw + 16g，g = 2、3 是 up 行 I + n·128 + 32·tw + 16(g−2)。输出列为
-    32·tw .. +31，与 BM256 的 wave_n 列分法相同，所以 A2 的 scale 组仍是整个 N tile 的 128 列。
-  - Down：g = 0..3 是 W2 行 n·256 + 64·tw + 16g，输出列 64·tw .. +63。W scale 组是 (n·256 + 64·tw) // 128，
-    每个 wave 一个。
-- 每个 wave 算所有 S 个 M slice（每个 16 行）的自己的列：accum[s][g]，16·S VGPR（S = 8 时 128）。
-- **B 不经过 LDS**：每个 wave 把自己的 4 组权重直接读进寄存器。
-  - 每个 K block 4 组 × 2 条 `buffer_load_dwordx4`：voffset = 16·lane + 1024·j，soffset = 组基址（行·K）+ 2048·k，
-    nt（cache policy aux = 2）。
-  - 寄存器里是 2 个 K block 的 ring（64 VGPR），读进来就是 MFMA 操作数（§2.2）。
-- **A 经过 LDS**：
-  - 512 个线程拷贝 ⌈S/4⌉ 份，每份 64 行；GateUp 按 token gather，Down 读 A2 的 sorted 行。
-  - 第 c 份由线程 tid 负责行 64c + tid//8、chunk tid%8，与 BM256 的 A packet 相同，LDS 也用同样的 swizzle。
-  - A scale：线程 tid 读行 tid % 128 的 scale，写进 LDS 的 sa 区（4 个线程写同一个值）。
-- **W scale**：一个 VGPR，GateUp 为 lane = side·KB + k，Down 为 lane = k。
-
-### 6.4 行数 S 与变体
-
-- 用到的行数 used_rows = 最后一个有效行 + 1。每个 wave 对行 0–63、64–127 的 route 各做一次 ballot，取最高位；
-  wave 内一致。
-- S = ⌈used_rows / 16⌉，S ∈ 1..8。
-  - 每个 S 编译一份 K 循环和 epilogue，用 if 链按 used_rows 选择。
-  - MFMA、A 的拷贝、写出都按 16 行粒度随 route 数变化，而不是固定 128 行。
-- 16·S 行之外：
-  - 不做 MFMA，不写出；A 的拷贝虽然覆盖 64 行一份，但这些行是 padding，load 越界、不访存。
-  - GateUp 和 Down 由同一张 sort 表算出同一个 S，所以 Down 只读 GateUp 写过的行。
-- **寄存器布局**：S ≤ 6 用 full，S ≥ 7 用 light（S = 7、8 时 accum 已有 112 / 128 VGPR）。
-- **每个变体用自己的不透明 tid 拷贝**（`v_mov_b32 ... ; slices S`，注释各不相同）。
-  - 否则 LLVM 会把各变体相同的 prologue load 提到分支之前，结构化后的 CFG 让它们活过每个变体的 K 循环，造成 spill。
-  - 同样的 inline asm 也会被提出去，所以注释必须不同。
-
-### 6.5 pair 任务的 K 循环
-
-![pair 任务的 K 循环](design_moe_a8w8_blockscale_gfx942/pair_kloop.png)
-
-- 8 个 wave 一起走，不错开。每个 K block 分两个 phase。
-- **compute phase**：
-  - 先发 B(k+1) 到 ring 的另一半（不等待）。
-  - 对每个 slice s：从 LDS 读 A（2 × `ds_read_b128`）和 sa，发 16 个 MFMA（4 组 × 4 个 K 步），按退休表退休上一个 slice。
-- **memory phase**（只有 VMEM、LDS 和 barrier）：
-  1. full：发 A(k+2) 到暂存槽 k%2。
-  2. `s_waitcnt lgkmcnt(0)`，barrier。
-  3. 把 A(k+1) 和它的 scale 从暂存槽写进 LDS tile。
-  4. `s_waitcnt lgkmcnt(0)`，barrier。
-  5. light：这时才发 A(k+2) 到唯一的暂存槽。
-- **LDS A tile 是单缓冲**：第一个 barrier 之前所有 wave 都读完 A(k)，之后才写 A(k+1)。
-  - barrier 之前的 `s_waitcnt lgkmcnt(0)` 必须显式写：指令选择可能把用这些读结果的 MFMA 移到 barrier 之后，
-    "消费者在 barrier 前"不能保证读已返回。
-- **prologue 的 VMEM 顺序与循环一致**：A(0)、B(0)、（full）A(1)。
-  - 循环头合并 prologue 和回边两条路径的 vmcnt，取更严格的一个。
-  - 顺序不一致时，循环里等 B 的 wait 会连带等刚发的 A。
-- **K 循环的次数**经一条 `s_mov_b32`（inline asm）变成不透明值。否则 K = 256（循环 1 次）时 LLVM 把循环展平，直线代码
-  spill，而这些 launch 没有 scratch。
-- **MFMA 顺序与退休**：
-
-| | full（S ≤ 6） | light（S ≥ 7） |
-|---|---|---|
-| 一个 slice 的 MFMA 顺序 | K 步 (j, h) 在外、组 g 在内 | K 半 j → 组对 → K 四分之一 h → 组对内的组 |
-| 退休 | 第 p 个 MFMA 后退休上一个 slice 的组 p//4、元素 p%4 | 组 g 的元素 e 在该链最后一步之后 2 + e 个 MFMA 退休，总在 g 的下一条链开始之前 |
-| partial | 两套（按 slice 奇偶） | 一套（省 16 + 4 VGPR） |
-| 下一个 slice 的 A | 在本 slice 的 MFMA 之前整片读入（提前一个 slice） | 本 slice 的 K 半 0 用完后读下一片的半 0，slice 末尾读半 1（省 8 VGPR） |
-| A 暂存 | 2 个槽，A(k+2) 在 barrier 之前发 | 1 个槽，A(k+2) 在写完 LDS 之后发（省一个槽） |
-
-两种布局下每个累加器的累加顺序相同，结果逐位一致。light 的代价是退休窗口和预读距离变短：在第三版 4-wave kernel 上
-全部用 light 时 S ≤ 5 比 full 慢 3–5%，所以只在放不下的 S = 7、8 使用，pair 任务沿用这个选择
-（[record §7.2–7.4](record/moe_small_m_gfx942.md)）。
-
-### 6.6 pair 任务的 epilogue
-
-- **GateUp**（每个 half 算自己的 N tile）：
-  - 每个 slice：v = SiLU(gate)·up（每 lane 2 个 sub × 4 个值）；wave 内用 `ds_bpermute`（l^16、l^32）求行最大值，
-    lane 0–15 写进 sa 区的 [行·8 + wave]；barrier。
-  - 行 amax = 本 half 4 个 wave 的最大值；量化后写进本 half 的 FP8 tile（[0, 16K) 或 [16K, 32K)，不 swizzle）：
-    行、chunk tw·2 + sub、dword l//16；barrier。
-  - 写出：half 内线程 htid = tid % 256，行 = 32·part + htid//8，chunk = htid%8，每条 `buffer_store_dwordx4` 每个 wave
-    8 行 × 128 B。行 ≥ 16·S 的 store 用 OOB_OFFSET 丢弃。
-  - scale：htid < 16·S 的线程写 a2_scale_t[n][256b + htid]。
-- **Down**：与 BM256 相同的转置思路，按组对（32 列）转置。
-  - 每个 wave 16 行 × 16 dword，行距 18。
-  - atomic i 由 lane 16g .. 16g+15 写行 4i + g，每条 atomic 4 行 × 64 B。
-  - token 偏移用 `ds_bpermute` 从持有该行的 lane 取；无效行跳过。
-  - 先 `s_waitcnt vmcnt(0)`；4 个 LDS 读包在一个不透明拷贝里。
-- epilogue 的线程下标也从一个带注释的不透明 tid 拷贝算。否则它与 prologue 相同的表达式会被 GVN 合并，跨 K 循环存活。
-
-### 6.7 两种任务在一个 kernel 里
-
-- pair 任务的入口再取一个不透明 tid（`"; pair task"`）。否则 BM256 任务和 pair 任务相同的下标计算会被 SimplifyCFG /
-  GVN 合并或提前，延长寄存器生命周期。
-- LDS：BM256 任务用 §2.5 的布局；pair 任务在同一块 64 KiB 的开头取自己的视图（A 区、sa 区）。扫描用的 9 个 dword 在
-  任务开始前由一个 barrier 释放。
-- 大 block 的 BM256 任务与 §3、§4 完全相同。merged 不和 bm128 一起用：大 block 的 route > 128，用不上 128 行流水线。
-
-### 6.8 编译与缓存
-
-- FlyDSL 的 kernel 缓存键只含 root 文件同目录的源码和闭包里的标量，不含 plugin 对象和它的代码。import aiter 后还会
-  开启磁盘缓存。
-- 所以 plugin 的 `key` 是 merged 模块（及其 import 的 pyhip 模块）源码的哈希，放进 launch 的闭包。没有它时，改了
-  plugin 也会复用第一次编译的 kernel。
-- `merged_plugin(mode, n_dim, k_dim, topk, num_experts)` 用 `functools.cache`，每个形状一个 plugin 对象。
-- kernel 内动态 `if` 里赋值的名字不能与外层同名（FlyDSL AST 改写的限制）；在 kernel 外定义、含动态 `if` 的函数要先过
-  `ASTRewriter.transform`（`task`、`scan`、`emit_pair`）。
-
-## 7. 入口函数
+## 6. 入口函数
 
 | 函数 | 做什么 |
 |---|---|
-| `fused_moe_a8w8_blockscale_gfx942(..., single_store=True, bm128=True)` | aiter 路径：route counts → zero rows（或 `out.zero_()`）→ GateUp → Down。A2 和 scale 每次从 torch 分配，sort block 数取 min(sort 容量, `max_sorted_blocks`)。 |
-| `fused_moe_a8w8_blockscale_gfx942_mixed(...)` | sort 已清零 out：block 数 ≤ 2048 时 merged GateUp + merged Down，否则 BM256 + bm128（atomic）。 |
-| `fused_moe_a8w8_blockscale_gfx942_sort(...)` | aiter `moe_sorting(256, moe_buf=out)` + `_mixed`。 |
+| `fused_moe_a8w8_blockscale_gfx942(..., num_rows=None, single_store=None, out_cleared=False)` | aiter 调用的入口：route counts → zero rows（single_store）或 `out.zero_()` → GateUp → Down。single_store 缺省：T > `ATOMIC_TOKENS`（2048）或给了 num_rows 时为 True。`out_cleared=True`：out 已由调用方清零（aiter `moe_sorting` 拿到 out 作 moe_buf 时在 sort 的 launch 里清零），入口不再清零，Down 对所有 route 用 atomic。A2 和 scale 每次从 torch 分配，sort block 数取 min(sort 容量, `max_sorted_blocks`)。 |
 | `unsupported_reason(tokens, H, I, topk, local_experts)` | aiter hook 判断能否接管：H ≤ 4096，以及 GateUp / Down 的 `validate_parameters`（含 sort 容量下 A2 的 2 GiB 上限）。 |
-| `moe_gateup_a8w8_blockscale_gfx942_lds(a, w1, a_scale_t, w1_scale, sorted_ids, expert_ids, num_valid_ids, out, out_scale_t, topk, bm128=False)` | BM256 GateUp |
-| `moe_down_a8w8_blockscale_gfx942_lds(a2, w2, a2_scale_t, w2_scale, sorted_ids, sorted_weights, expert_ids, num_valid_ids, out, topk, zero_out=True, single_store=False, route_counts=None, bm128=False)` | BM256 Down |
-| `moe_gateup_merged(...)` / `moe_down_merged(...)` | merged 两个 stage（Down 不支持 single_store） |
+| `moe_gateup_a8w8_blockscale_gfx942_lds(a, w1, a_scale_t, w1_scale, sorted_ids, expert_ids, num_valid_ids, out, out_scale_t, topk)` | GateUp（每个 block 选流水线，§5） |
+| `moe_down_a8w8_blockscale_gfx942_lds(a2, w2, a2_scale_t, w2_scale, sorted_ids, sorted_weights, expert_ids, num_valid_ids, out, topk, zero_out=True, single_store=False, route_counts=None)` | Down（每个 block 选流水线，§5） |
 
 - 所有 launch 走 `helpers.run_compiled`：第一次调用之后用缓存的 `CompiledFunction`，每个 kernel 的 host 开销 11–23 µs。
 - kernel 带 target feature `-packed-fp32-ops` 编译（不生成 packed FP32 指令）。
 
-## 8. 实现要点（容易出错的地方）
+## 7. 实现要点（容易出错的地方）
 
 1. **寄存器**：8 个 wave、每 SIMD 两个 wave，每个 wave 最多 256 VGPR。accum 已占 128，K 循环里的暂存、A / B 操作数、
    partial 要精打细算。每次改动都看 ISA 的 `.vgpr_count` 和有没有 scratch；这些 launch 没有分配 scratch，spill 会直接
    访存错误。
-2. **一个 kernel 里有两份大代码时**（bm128 的两条流水线、merged 的两种任务、pair 的 8 个变体）：
-   - 每条分支用自己的不透明 tid 拷贝，注释各不相同，防止公共前缀被提前、公共下标被合并；
-   - 每条分支以一条不同的空 inline asm 结尾，防止公共尾部被下沉（§5）。
+2. **一个 kernel 里有多份大代码**（BM256、BM128 的 9 个版本）：每条分支以一条不同的空 inline asm 结尾，防止公共
+   尾部被下沉（§5）；BM128 各版本的下标取自各自的不透明 tid，防止公共的 load 被提到分支前。
 3. **inline asm 的访存**（atomic、store）不计入 LLVM 的 vmcnt：发之前 `s_waitcnt vmcnt(0)`。LDS 读结果用一个不透明拷贝
    集中，只等一次。
 4. **LDS 的 WAR**：改写一个 LDS 区之前，所有读者的读必须已返回。读者在 barrier 前 `s_waitcnt lgkmcnt(0)`，不要依赖
@@ -602,25 +537,36 @@ padding 行同样写出：FP8 0、scale 0。
    barrier 总数必须相同；用审计工具检查。
 8. **越界偏移**：所有无效行用 OOB_OFFSET，而不是分支；extent 要留在 0x7FFF0000 以内。
 9. **wave 内一致的值**（expert、block、计数）用 `readfirstlane` 放进 SGPR，buffer 基址也放在 SGPR。
-10. **FlyDSL**：buffer 接口的 voffset / soffset 是字节；`fx.copy` 的 soffset 是元素。缓存键、AST 改写的限制见 §6.8。
+10. **FlyDSL**：buffer 接口的 voffset / soffset 是字节；`fx.copy` 的 soffset 是元素。kernel 内动态 `if` 里赋值的名字
+    不能与外层同名（AST 改写的限制）。kernel 之外定义、含动态 `if` 的函数（`compile_moe_bm128` 的 `emit`）要经
+    `ASTRewriter.transform`。
+11. **K 循环里不要有分支**：LLVM 会把分支后的 vmcnt 等待算得保守（等到刚发出的 load），并把 retire 的 FMA 挪走。
+    需要按条件变化的东西做成编译期的版本，在循环外分支。
+12. **执行不同代码的 wave**（BM128 的计算 wave 和搬 A 的 wave）在一起运行期间执行的 `s_barrier` 次数必须相同。
+    一个 wave 走到 kernel 末尾之后，`s_barrier` 只等剩下的 wave（搬 A 的 wave 在 K 循环后结束，epilogue 的 barrier
+    只有计算 wave 参与）。
 
-## 9. 验证
+## 8. 验证
 
 - **正确性**（gfx942）：
 
   ```bash
-  python -m pytest -q tests/contrib/moe/test_gateup_a8w8_blockscale_gfx942.py   # GateUp FP8 输出，6 个形状
-  python -m pytest -q tests/contrib/moe/test_down_a8w8_blockscale_gfx942.py     # Down、single_store、bm128、GateUp→Down、aiter 入口
-  python -m pytest -q tests/contrib/moe/test_moe_small_m_gfx942.py              # merged、sort / mixed 路径、容量退回
+  python -m pytest -q tests/contrib/moe/test_gateup_a8w8_blockscale_gfx942.py   # GateUp FP8 输出，BM128 与 BM256 逐位比较
+  python -m pytest -q tests/contrib/moe/test_down_a8w8_blockscale_gfx942.py     # Down、single_store、GateUp→Down、aiter 入口
   ```
 
-  - 参考实现按同样的方式量化中间结果。
-  - bm128 GateUp 在它计算的行上与 BM256 逐位相同；merged GateUp 在大 block 上与 BM256 逐位相同。
+  - 参考实现按同样的方式量化中间结果。测试形状覆盖只有小 block、恰好 128 / 129 个 route、大小混合、只有大 block，
+    以及 "ladder"：各 expert 的 route 数取遍 1..8 个 slice 的边界（BM128 的每个 S 版本）。
+  - 小 block 上 GateUp 写的行与 BM256 逐位相同：把每个小 block 的第 128 行改成一个 route（复制第 0 行），整张表
+    就都走 BM256，两次运行里 BM128 流水线写过的行必须相同；不写的行保持哨兵值。Down 用同样的办法比较
+    （single_store 的行逐位，atomic 的行按误差）。
   - Down 的多 route token 用 BF16 atomic，累加顺序不固定，按误差范围比较；单 route 的行逐位可复现。
 - **机器码**：`FLYDSL_DUMP_IR=1 FLYDSL_DUMP_DIR=<dir> FLYDSL_RUNTIME_ENABLE_CACHE=0` 运行任一测试，得到
-  `<dir>/<kernel>_0/22_final_isa.s`。看 VGPR、SGPR、LDS、spill，以及 K 循环的指令（每 2 个 K block：GateUp 743 条、
-  Down 708 条；bm128 的 128 行循环 399 / 406 条）。
-- **流水线审计**：`python tests/contrib/moe/audit_moe_pipeline_gfx942.py --dump <dir>`，编译两个 kernel 并检查 barrier
-  配对、LDS 的 RAW / WAR、waitcnt 覆盖；`--plot <dir>` 画 §3.5 的时间线，`--self-test` 检查故意改坏的 kernel 会被发现。
+  `<dir>/<kernel>_0/22_final_isa.s`。看 VGPR（GateUp 250、Down 246）、SGPR、LDS、spill（必须为 0），以及 K 循环的指令
+  （每 2 个 K block：BM256 GateUp 743 条、Down 708 条；BM128 的计算 wave S = 8 时 707 / 687 条）。
+- **流水线审计**：`python tests/contrib/moe/audit_moe_pipeline_gfx942.py --dump <dir>`，编译两个 kernel，对各自的
+  BM256 流水线检查 barrier 配对、LDS 的 RAW / WAR、waitcnt 覆盖；`--plot <dir>` 画 §3.5 的时间线，
+  `--self-test` 检查故意改坏的 kernel 会被发现。BM128 流水线没有接入审计：它每个 K block 只有一个 barrier，一个
+  tile 在一个 K block 里只被写（wave 4–7）或只被读（wave 0–3），正确性由逐位比较的测试覆盖。
 - **性能**：`tests/contrib/moe/bench_moe_a8w8_blockscale_gfx942_vs_asm.py`（与 aiter asm 比）、
-  `tests/contrib/moe/bench_moe_small_m_gfx942.py`（asm / bm256 / bm128 / merged，带空闲 GPU 门限）。
+  `tests/contrib/moe/bench_moe_small_m_gfx942.py`（asm / flydsl，带空闲 GPU 门限）。

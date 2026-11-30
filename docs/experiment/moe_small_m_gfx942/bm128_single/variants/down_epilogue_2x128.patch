@@ -1,0 +1,110 @@
+--- a/moe_bm128_a8w8_blockscale_gfx942.py
++++ b/moe_bm128_a8w8_blockscale_gfx942.py
+@@ -77,8 +77,10 @@
+ # Cache policy bits of the B loads: non-temporal where no other task reads the weights, else the default.
+ B_AUX_STREAM = 2
+ B_AUX_SHARED = 0
+-# Down epilogue transpose: per wave 16 rows x 16 dwords; an even pitch keeps the 8 B writes aligned.
+-TRANSPOSE_PITCH = 18
++# Down epilogue transpose: per compute wave 16 rows x 32 dwords (a slice's rows x the wave's 64 columns in BF16); with
++# this pitch neither the 8 B writes nor the 4 B reads of a wave conflict on an LDS bank.
++TRANSPOSE_PITCH = 34
++assert COMPUTE_WAVES * 16 * TRANSPOSE_PITCH <= LDS_DWORDS
+ 
+ 
+ @functools.cache
+@@ -480,8 +482,8 @@
+             )
+ 
+         def down_epilogue(S, accum, tid):
+-            """routing weight * row in BF16, through a per-wave LDS transpose per pair of weight groups: 4 rows x 64 B
+-            per store / atomic."""
++            """routing weight * row in BF16, through a per-wave LDS transpose per slice: 2 rows x 128 B per store /
++            atomic, as in the BM256 pipeline."""
+             lane = tid % 64
+             lane_rows = [s * SLICE_ROWS + lane % 16 for s in range_constexpr(S)]
+             weight_rsrc = _rsrc_of(ctx.pSortedWeights, capacity * 4)
+@@ -500,48 +502,44 @@
+                 token_offsets.append(valid.select(row_offset, fx.Int32(-1)))
+             transpose = wave * (16 * TRANSPOSE_PITCH)
+             write_base = transpose + lane % 16 * TRANSPOSE_PITCH + lane // 16 * 2
+-            read_base = transpose + lane // 16 * TRANSPOSE_PITCH + lane % 16
+-            column = n_tile * (tile_n * 2) + wave * (32 * GROUPS) + lane % 16 * 4
++            read_base = transpose + lane // 32 * TRANSPOSE_PITCH + lane % 32
++            column = n_tile * (tile_n * 2) + wave * (32 * GROUPS) + lane % 32 * 4
+             # LLVM does not count the asm stores: retire every load first so no later vmcnt wait covers them.
+             rocdl.s_waitcnt(vmcnt=0)
+             for s in range_constexpr(S):
+-                row_offsets = None
+-                for pair in range_constexpr(GROUPS // 2):
+-                    for side in range_constexpr(2):
+-                        values = Vec(accum[None, s * GROUPS + pair * 2 + side].load())
+-                        words = pack_bf16x2_rne([values[element] * weights[s] for element in range_constexpr(4)])
+-                        lds_view(write_base + side * 8, 2).store(Vec.from_elements(words, fx.Int32))
+-                    if const_expr(pair == 0):
+-                        # Store i covers rows 4 i .. 4 i + 3 of the slice (lane // 16), 64 B each.
+-                        row_offsets = [
+-                            fx.Int32(rocdl.ds_bpermute(T.i32, ((4 * i + lane // 16) * 4).ir_value(), token_offsets[s].ir_value()))
+-                            for i in range_constexpr(4)
+-                        ]
+-                    reads = [Vec(lds_view(read_base + 4 * i * TRANSPOSE_PITCH, 1).load())[0].ir_value() for i in range_constexpr(4)]
+-                    # One opaque copy of the 4 LDS reads: one wait, and LLVM cannot sink a read into a store branch.
+-                    copied = llvm.inline_asm(
+-                        ir.Type.parse("!llvm.struct<(" + ", ".join(["i32"] * 4) + ")>"),
+-                        reads,
+-                        "",
+-                        ",".join(["=v"] * 4 + [str(i) for i in range(4)]),
+-                        has_side_effects=True,
+-                    )
+-                    pair_column = column + pair * 64
+-                    for i in range_constexpr(4):
+-                        value = fx.Int32(llvm.extractvalue(T.i32, copied, [i])).ir_value()
+-                        row_offset = row_offsets[i]
+-                        if const_expr(single_store):
+-                            address = ((row_offset & -2) + pair_column).ir_value()
+-                            if (row_offset >= 0) & ((row_offset & 1) == 1):
+-                                llvm.inline_asm(None, [address, value, out_base], "global_store_dword $0, $1, $2", "v,v,s", has_side_effects=True)
+-                            if (row_offset >= 0) & ((row_offset & 1) == 0):
+-                                llvm.inline_asm(None, [address, value, out_base], "global_atomic_pk_add_bf16 $0, $1, $2", "v,v,s", has_side_effects=True)
+-                        else:
+-                            if row_offset >= 0:
+-                                llvm.inline_asm(
+-                                    None, [(row_offset + pair_column).ir_value(), value, out_base], "global_atomic_pk_add_bf16 $0, $1, $2",
+-                                    "v,v,s", has_side_effects=True,
+-                                )
++                # Store i covers rows 2 i (lanes 0-31) and 2 i + 1 (lanes 32-63) of the slice: the wave's 128 B of each.
++                row_offsets = [
++                    fx.Int32(rocdl.ds_bpermute(T.i32, ((lane // 32 + 2 * i) * 4).ir_value(), token_offsets[s].ir_value()))
++                    for i in range_constexpr(8)
++                ]
++                for g in range_constexpr(GROUPS):
++                    values = Vec(accum[None, s * GROUPS + g].load())
++                    words = pack_bf16x2_rne([values[element] * weights[s] for element in range_constexpr(4)])
++                    lds_view(write_base + g * 8, 2).store(Vec.from_elements(words, fx.Int32))
++                reads = [Vec(lds_view(read_base + 2 * i * TRANSPOSE_PITCH, 1).load())[0].ir_value() for i in range_constexpr(8)]
++                # One opaque copy of the 8 LDS reads: one wait, and LLVM cannot sink a read into a store branch.
++                copied = llvm.inline_asm(
++                    ir.Type.parse("!llvm.struct<(" + ", ".join(["i32"] * 8) + ")>"),
++                    reads,
++                    "",
++                    ",".join(["=v"] * 8 + [str(i) for i in range(8)]),
++                    has_side_effects=True,
++                )
++                for i in range_constexpr(8):
++                    value = fx.Int32(llvm.extractvalue(T.i32, copied, [i])).ir_value()
++                    row_offset = row_offsets[i]
++                    if const_expr(single_store):
++                        address = ((row_offset & -2) + column).ir_value()
++                        if (row_offset >= 0) & ((row_offset & 1) == 1):
++                            llvm.inline_asm(None, [address, value, out_base], "global_store_dword $0, $1, $2", "v,v,s", has_side_effects=True)
++                        if (row_offset >= 0) & ((row_offset & 1) == 0):
++                            llvm.inline_asm(None, [address, value, out_base], "global_atomic_pk_add_bf16 $0, $1, $2", "v,v,s", has_side_effects=True)
++                    else:
++                        if row_offset >= 0:
++                            llvm.inline_asm(
++                                None, [(row_offset + column).ir_value(), value, out_base], "global_atomic_pk_add_bf16 $0, $1, $2",
++                                "v,v,s", has_side_effects=True,
++                            )
+ 
+         def dispatch(index, used_rows):
+             slices = SLICE_COUNTS[index]

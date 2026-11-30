@@ -40,6 +40,15 @@ pipeline in the GateUp kernel", gfx950), here for both gfx942 kernels.
 - After 1a4fc73 the BM256 kernels keep only the aiter configuration (record §11): the BF16-output GateUp test and the
   2x4 / kernel-reduce / unsorted-A2 Down configurations are gone; bm128 is tested by the `test_down` configs `bm128`,
   `single-bm128`, `test_gateup_down_bm128` and `test_fused_entry`.
+- After 8bfd22e the `bm128` option is gone (record §12): the kernels always pick the 256-row or the 128-row pipeline
+  by the block's row 128. The BM256-only kernel (`bm128=False`, the "bm256" rows here) and the merged kernels no
+  longer exist; the tests are `test_gateup_bm128_equals_bm256`, `test_gateup_down_fp8_pipeline` and `test_fused_entry`.
+- Record §13: the 128-row pipeline measured here now runs only the last block of an expert with more blocks. A block
+  that is its expert's only one runs the BM128 pipeline of `src/contrib/flydsl/moe_bm128_a8w8_blockscale_gfx942.py`
+  (weights streamed into VGPRs, 1 to 8 sixteen-row slices), so the "bm128" rows here for T <= 4096 are those of the
+  code before that change.
+- Record §14: the 128-row pipeline measured here no longer exists. Every block without a route at row 128 runs the
+  BM128 pipeline ([../bm128_single/README.md](../bm128_single/README.md)).
 
 ## Tools (`tools/`)
 
