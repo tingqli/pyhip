@@ -11,6 +11,8 @@
 
 Qwen4 prefill 以独立 FP64 参考验收，保留 BF16 D/P/Y 边界和未舍入的 Up logits；阈值未放宽。Torch BF16 reference 留作框架差异对照，benchmark 在 Qwen4 路径单独记录它相对 FP64 的超差数。完整 FP64 Down 有明显性能代价，旧功能版的性能数据不适用于这一精度修复版本；后续优化需对照当前 oracle 验收。Qwen4 decode 和 Qwen3.8 kernel 的数值路径保持原样。
 
+当前 Down 已采用每 lane K8 的 16-byte 读取和寄存器交换，保持原 packed 布局与 FP64 累加顺序。向量化的 profiler 依据、无效尝试、完整验收及公共入口性能持续记录在 [优化记录](optimization_notes.md)；T4096 的同设备 Graph 对照相对 `d39523b` 约提升 3.37×。
+
 功能验证环境为 ROCm gfx942、MI308X / 80CU。其他 ROCm 架构发出 warning 后继续尝试执行；实际编译、执行或精度错误正常报错。`GRReadPrefill` 与 `GRReadDecode` 保留供分阶段检查及已有调用兼容；业务调用使用统一函数。
 
 ## 最小接入

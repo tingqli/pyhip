@@ -15,7 +15,7 @@ from pyhip.ops.gr_read.flydsl.common import preshuffle_weight
 from pyhip.ops.gr_read.flydsl.shapes import QWEN38, QWEN4, shape_from_weights
 from pyhip.testing.gr_read import (
     assert_decode_close, capture_decode, check_batch, check_decode_stages,
-    decode_reference, guarded, make_decode_inputs, reference_prefill,
+    decode_reference, guarded, make_decode_inputs, reference_prefill, round_fp64_to_bf16,
 )
 
 
@@ -69,6 +69,42 @@ def test_qwen4_decode_rows(gpu, rows):
 @pytest.mark.parametrize('rows', (65, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1024, 2049, 4097, 65537))
 def test_qwen4_prefill_rows(gpu, rows):
     check_batch(rows, argparse.Namespace(seed=131, shape='qwen4', scope='all'))
+
+
+@pytest.mark.parametrize('rows', (1, 15, 17, 65))
+@pytest.mark.parametrize('offset', (0, 8))
+def test_qwen4_vector_load_coordinates(gpu, rows, offset):
+    """Sparse logical weights probe every K4/K8 lane group and non-base pointers."""
+    generator = torch.Generator(device=gpu).manual_seed(4261)
+    x = torch.randn((rows, 8192), dtype=torch.bfloat16, device=gpu, generator=generator)
+    columns = torch.arange(256, device=gpu)
+    indices = columns * 31 % 8192
+    indices[:32] = torch.arange(32, device=gpu)
+    indices[-8:] = torch.arange(8184, 8192, device=gpu)
+    signs = torch.where(columns % 2 == 0, 1., -1.).to(torch.bfloat16)
+    wd = torch.zeros((256, 8192), dtype=torch.bfloat16, device=gpu)
+    wd[columns, indices] = signs
+    wu = torch.zeros((8192, 256), dtype=torch.bfloat16, device=gpu)
+    pd, pu = prepare_weights(wd, wu)
+
+    def placed(tensor):
+        storage = torch.full((tensor.numel() + 32,), 97, dtype=tensor.dtype, device=gpu)
+        view = storage[offset:offset+tensor.numel()].view(tensor.shape)
+        view.copy_(tensor)
+        return view, storage
+
+    x, sx = placed(x)
+    pd, sw = placed(pd)
+    partial, sp = placed(torch.empty((rows, 256), dtype=x.dtype, device=gpu))
+    before_x, before_w = x.clone(), pd.clone()
+    reader = GRReadPrefill(rows, pd, pu, partial=partial)
+    expected = round_fp64_to_bf16(torch.nn.functional.silu(x[:, indices].double() * signs.double() / 4))
+    actual = reader.run_down(x)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert torch.equal(x, before_x) and torch.equal(pd, before_w)
+    for tensor, storage in ((x, sx), (pd, sw), (partial, sp)):
+        assert torch.all(storage[:offset] == 97)
+        assert torch.all(storage[offset+tensor.numel():] == 97)
 
 
 @pytest.mark.parametrize('rows', (1, 17, 19, 33, 64))

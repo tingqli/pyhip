@@ -58,6 +58,7 @@ python3 tests/ops/gr_read/test_gr_read.py --phase prefill --rows 128 --check-onl
 - 准备对象 `GRReadDecode`、`GRReadPrefill` 与函数式 `gr_read()` 的数值、shape、空输入和尾行。
 - Decode 紧凑 FP32 P `[4,T,R]`；Prefill BF16 P `[T,R]`，Qwen3.8 R320 / Qwen4 R256。P/Y 污染、两端 guard、输入/权重不变及改变输入后的 replay。
 - 两种 shape 同进程交替调用、换权重、Graph/cache 隔离、跨设备 prepared/public 入口；CPU 整数索引验证 H64 交错和 preshuffle 逆变换。
+- Qwen4 FP64 Down 的向量读取：用稀疏逻辑权重验证所有 K4/K8 lane group、K 尾部、M 尾行、16-byte 对齐的非零 storage offset，以及输入/packed 权重/partial 两端 guard。
 - 编译缓存复用、输出生命周期、Graph 工作区、stream/device 和接口契约。
 - 固定 Torch/Triton 对照的独立原始权重副本、无框架依赖和 counter replay。
 - Decode capture / Prefill sample 的真实 P 地址、无 tensor 引用残留、纯打印禁用观察器和输出选项传递。
