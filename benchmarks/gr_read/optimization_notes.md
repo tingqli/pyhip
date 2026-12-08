@@ -81,3 +81,54 @@ HIP_VISIBLE_DEVICES=0,1 PYTHONPATH=src python3 -m pytest -q tests/ops/gr_read
 3. 单个热权重的结论不能代表多层轮换。本轮使用 81 对真实权重，并记录工作集与分配方式。
 4. 确认 reference 自身的边界。FP32 dot 的累加顺序、近似 reciprocal、FP64→FP32→BF16 的两次舍入都会影响中点，不能靠放宽容差解决。
 5. 保留负结果。此次标量重排和简单预取的大 T 结果，解释了为什么最终选择合并读取，而不是只调整语句顺序。
+
+## 2026-12-08：减少 lane 重排、比较共享 X（独立实验）
+
+基线 `eaa1a19`。本节保留接入前的独立实验记录；正式接入与验收见下一节。实验继续保持 FP64 MFMA 的 K 顺序、直接 BF16 RNE、FP64 SiLU 和原 preshuffle。
+
+### 实验结果
+
+沿用 MI308X/gfx942、FlyDSL 0.5.5、81 对主干真实权重和交错 Graph A/B。T128/T4096 的各候选 P/Y 均与基线逐位一致，每档另选三对权重直接检查 FP64 reference。
+
+| 方案 | T128 pair（µs） | 相对基线 | T4096 pair（µs） | 相对基线 |
+|---|---:|---:|---:|---:|
+| 一次 bpermute / 操作数 | 218.094 | 1.08× | 1485.583 | 1.16× |
+| 各 wave 独立 LDS，读 word 再提取 BF16 | 198.191 | 1.18× | 1137.403 | 1.52× |
+| workgroup 共享 X，读 word | 228.843 | 1.03× | 1156.812 | 1.49× |
+| 各 wave 独立 LDS，直接读 BF16 | 183.013 | 1.28× | 1132.799 | 1.53× |
+| workgroup 共享 X，直接读 BF16 | 228.772 | 1.03× | 1158.297 | 1.49× |
+
+pair 是实验 Down 接未修改的 Up，使用预分配 P；加速比按各自同一次 A/B 的基线计算。它不是已接入公共 API 或整模型的收益。直接 BF16 组的基线为 T128=234.679 µs、T4096=1728.083 µs。
+
+### 从结果中学到什么
+
+- 少一次 bpermute 需要调整 lane 的加载分工。本次让两个 group 加载相同 packet，交换前选 word，把每个 K32 tile 的 bpermute 减半，但向量 load 指令从 2 增到 4；ATT 的热点回到 VMEM，因此收益有限。
+- 每个 wave 使用独立 LDS 区域可以替代重排。数据行距取 36 个 BF16（72 B），用于改善 bank 映射；此处没有采专门的 bank-conflict counter。
+- 共享 X 需要连同同步一起判断。wave0 读取并写入双 buffer，其他 wave 等一次 block barrier；ATT 中 barrier 占 stall 约 10.2%～11.5%，抵消了部分减少读取的收益。
+- 更高资源上限不保证更快。private LDS 为 72 VGPR、9 KiB LDS、7 waves/SIMD 上限；shared X 为 32 VGPR、实际 7168 B LDS、8 waves/SIMD 上限，但实测较慢。
+- 直接 BF16 LDS 读出减少了显式动态 half-word 提取，小 T 有进一步收益；大 T 与 word 版本接近。生成代码仍需位对齐和 FP64 扩展，下一热点就在这些操作附近。
+- 首个 opaque inline-ASM LDS 原型未通过逐位检查，已排除。采用编译器可见的 LDS memory operations 后重新验证；没有用错误输出对应的性能数字做结论。
+
+五个候选额外通过 450 次 Graph replay，覆盖 T1/15/17/65/129/513、输入变化、live-prefix、NaN padding 和 guard。后续优先验证各 wave 独立 LDS / BF16 读出的正式接入，再研究提取和转换调度；共享 X 暂不作为默认选择。
+
+## 2026-12-08：各 wave 独立 LDS / BF16 读取正式接入
+
+接入基线为 `eaa1a19`，选择上述 private/BF16 候选。每个 K32 tile 仍按原 N16/K32 preshuffle 做 16-byte 全局读取；随后写入各 wave 独立的 W/X LDS 区域，以 BF16 类型按 K4 次序读出并扩展到 FP64。无需在 workgroup 内共享 X，也无需 block barrier。
+
+每条 LDS 行为 36 个 BF16（32 个数据加 4 个 padding），四个 wave 的 W/X 总共 9 KiB。使用编译器可见的 LDS load/store；两阶段之间用带 memory clobber 的 `s_waitcnt lgkmcnt(0)`，保持编译器和 wave 内访问顺序。K 循环内所有 lane 均保持活动，物理尾行由 X buffer descriptor 返回零，P store 在循环结束后检查有效行。
+
+FP64 MFMA 的 K 累加顺序、直接 BF16 RNE、FP64 SiLU、Up、Qwen3.8 和 decode 路径保持不变；外部 packed 权重字节排列不变。
+
+接入后完整 201 项回归和 810 个真实 checkpoint/shape 组合通过，P 与独立 FP64 oracle 逐位一致，Y 满足原容差，公共入口与分阶段输出逐位一致。Qwen3.8 的 14 档保存基线仍逐位一致；现有回归同时覆盖尾行、storage offset、guard、Graph、非默认 stream 和双卡。
+
+### 公共入口同设备 A/B
+
+同一 MI308X、81 对真实主干权重、相同 X/W/Y，两侧均逐调用申请 P；当前侧调用公共 `gr_read()`。Graph 两轮权重/图、三次 replay/样本、两轮各三个样本，第二轮反转顺序。编译、packing、检查在计时外，三档的所有输出与基线逐位一致。
+
+| T | eaa1a19 Total（µs） | LDS 公共入口（µs） | 加速比 |
+|---:|---:|---:|---:|
+| 128 | 234.811 | 188.043 | 1.25× |
+| 4096 | 1726.863 | 1118.336 | 1.54× |
+| 16384 | 6830.328 | 4363.611 | 1.57× |
+
+仍是 standalone Graph 算子时间，不是整模型吞吐。后续热点继续看 BF16 位对齐、FP64 转换和加载到 LDS 的等待；保留独立 FP64 oracle，不因提速改变精度门槛。
