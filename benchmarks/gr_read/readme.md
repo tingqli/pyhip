@@ -1,40 +1,53 @@
 # GR read：接入、性能与框架预热
 
-公共入口为 `gr_read(x, packed_down, packed_up, output=None)`。它按输入实际行数选择 T1–32 decode 或 T33 起的 prefill，内部申请中间工作区并缓存编译产物。输入不额外补行，非空计算保持 Down＋Up 两个 GPU kernel。
+公共入口为 `gr_read(x, packed_down, packed_up, output=None)`。两种支持尺寸都按输入实际行数选择 T1–64 decode 或 T65 起的 prefill，内部申请中间工作区并缓存编译产物。输入不额外补行，非空计算保持 Down＋Up 两个 GPU kernel。
 
-固定维度为 C=4、H=2560、R=320、K=10240；当前实现与性能配置在 ROCm gfx942、MI308X / 80CU 上验证。其他 ROCm 架构发出 warning 后继续尝试执行；实际编译、执行或精度错误正常报错。`GRReadPrefill` 与 `GRReadDecode` 保留供分阶段检查及已有调用兼容；业务调用使用统一函数。
+| 模型 | C | H | R | K | 每份 packed 权重元素数 |
+|---|---:|---:|---:|---:|---:|
+| Qwen3.8 Flash Next | 4 | 2560 | 320 | 10240 | 3276800 |
+| Qwen4-35B-A3B / FP8 | 4 | 2048 | 256 | 8192 | 2097152 |
+
+两种形状的 HC 输入和权重都是 BF16。`prepare_weights` 根据原始矩阵形状识别，公共 `gr_read` 联合校验输入宽度和 packed 长度，调用方式保持一致。Qwen3.8 保留原调优配置。Qwen4 prefill 当前使用精度基线：Down 为 M16/W4/N4/BK32、FP64 MFMA 累加，直接 RNE 到 BF16，再以 FP64 计算除 4/SiLU 并直接 RNE 为 BF16 P；Up 仍为 M32/H64（N32）。权重 preshuffle 字节布局未变，非空调用仍是两个 kernel。
+
+Qwen4 prefill 以独立 FP64 参考验收，保留 BF16 D/P/Y 边界和未舍入的 Up logits；阈值未放宽。Torch BF16 reference 留作框架差异对照，benchmark 在 Qwen4 路径单独记录它相对 FP64 的超差数。完整 FP64 Down 有明显性能代价，旧功能版的性能数据不适用于这一精度修复版本；后续优化需对照当前 oracle 验收。Qwen4 decode 和 Qwen3.8 kernel 的数值路径保持原样。
+
+功能验证环境为 ROCm gfx942、MI308X / 80CU。其他 ROCm 架构发出 warning 后继续尝试执行；实际编译、执行或精度错误正常报错。`GRReadPrefill` 与 `GRReadDecode` 保留供分阶段检查及已有调用兼容；业务调用使用统一函数。
 
 ## 最小接入
 
-本轮函数接口验证使用 **FlyDSL 0.3.1、ROCm PyTorch 2.12.0**。原 kernel 的历史验证使用过 FlyDSL 0.3.2。先在已安装 ROCm PyTorch/FlyDSL 的环境中，从仓库根目录运行 `python3 -m pip install -e .`。
+双尺寸功能验证使用 **FlyDSL 0.5.5、ROCm PyTorch 2.10.0 / ROCm 7.2.4**。已适配当前 raw-buffer cache-policy attribute，并按 device 创建独立 JIT launcher，避免复用另一张设备的已加载 HIP module。原性能表来自较早的 FlyDSL 0.3.1/0.3.2 环境。先在已安装 ROCm PyTorch/FlyDSL 的环境中，从仓库根目录运行 `python3 -m pip install -e .`。
 
 ```python
 from pyhip.ops.gr_read import gr_read, prepare_weights
 
 # 模型加载 / 准备阶段，每对原始 BF16 权重只做一次。
-# w_down: [320, 10240]，w_up: [10240, 320]，同一张 ROCm GPU。
+# Qwen3.8: w_down [320,10240]，w_up [10240,320]。
+# Qwen4:   w_down [256,8192]，w_up [8192,256]。
+# 两者都是同一张 ROCm GPU 上的 BF16 权重。
 packed_down, packed_up = prepare_weights(w_down, w_up)
 
-# x 是已归一化、连续且 16B 对齐的 BF16 [T,10240]。
+# x 是已归一化、连续且 16B 对齐的 BF16 [T,K]。
 # 首次调用编译当前 T/配置；后续相同配置复用编译结果。
 y = gr_read(x, packed_down, packed_up)
 
-# 调用方已有 BF16 [T,2560] 输出时可直接写入，返回值就是 out。
+# 调用方已有 BF16 [T,H] 输出时可直接写入，返回值就是 out。
 y = gr_read(x, packed_down, packed_up, output=out)
 assert y is out
 ```
 
-每层每个 device 保留一份 packed 权重，所有 T 共用其指针。Down 为 N16/K32 preshuffle；Up 先按 H64 做 `reshape(4,40,2,4,2,4,320).permute(1,0,2,4,3,5,6)`，再做同一 N16/K32 preshuffle。这与现有 decode 的权重布局一致。将来接入 SGLang 时仍在加载阶段做一次，不能放进每次 forward。
+每层每个 device 保留一份 packed 权重，所有 T 共用其指针。Down 为 N16/K32 preshuffle；Up 先按 H64 做 `reshape(4,H//64,2,4,2,4,R).permute(1,0,2,4,3,5,6)`，再做同一 N16/K32 preshuffle。这与 decode 的权重布局一致。将来接入 SGLang 时仍在加载阶段做一次，不能放进每次 forward。
 
-函数默认每次申请独立输出，仍持有的旧输出不会被下一次调用覆盖。中间 P 由 PyHIP 管理：decode 为紧凑 FP32 `[4,T,320]`，prefill 为 BF16 `[T,320]`。缓存只保留编译产物，不持有调用方输入、权重或工作区。并发 stream 可共享只读权重和代码，工作区由 Torch 分配器隔离；调用方遵循正常的 Torch stream 依赖规则。
+函数默认每次申请独立输出，仍持有的旧输出不会被下一次调用覆盖。中间 P 由 PyHIP 管理：decode 为紧凑 FP32 `[4,T,R]`，prefill 为 BF16 `[T,R]`。缓存按 device、shape 和执行配置隔离，只保留编译产物，不持有调用方输入、权重或工作区。并发 stream 可共享只读权重和代码，工作区由 Torch 分配器隔离；调用方遵循正常的 Torch stream 依赖规则。
 
-Graph capture 前，用同一函数预热需要的 shape/配置和 device；缓存未命中时在 capture 内调用会明确报错。Graph replay 复用捕获时的地址，输出随 replay 更新。框架传入 X24、实际只有 17 行有效时，编译/执行仍是 T24，P 始终为 `[4,24,320]`；有效前缀由框架消费。普通 X17 则只编译并执行 T17，不自动编译 1..17。
+Graph capture 前，用同一函数预热需要的 shape/配置和 device；缓存未命中时在 capture 内调用会明确报错。两种 shape 各自预热。Graph replay 复用捕获时的地址，输出随 replay 更新。框架传入 X24、实际只有 17 行有效时，编译/执行仍是 T24，P 始终为 `[4,24,R]`；有效前缀由框架消费。普通 X17 则只编译并执行 T17，不自动编译 1..17。Qwen4 当前所有 prefill T 共用同一配置；decode 仍按需要的实际 T 逐档预热。
 
 外部 output 必须与输入 T/device 匹配、连续且 16B 对齐，不能与 X 或 packed 权重重叠。T=0 返回空输出且不编译、不 launch。接口用于推理，梯度输入需在 `torch.no_grad()` / `inference_mode()` 中使用。
 
 诊断时仍可构造 `GRReadPrefill(T, packed_down, packed_up, partial=p, output=y)`，通过 `run_down(x)` / `run_up(x)` 查看 P 或分阶段计时。准备对象持有的 Y 会被下一次对象调用覆盖；这一旧对象语义与函数的默认输出生命周期不同。
 
 ## 性能数据
+
+以下是 Qwen3.8 的历史记录，不能视为当前 FlyDSL 版本或 Qwen4 的性能结果。当前功能迁移没有重新做性能采样；历史表中的 T33/T64 prefill 与当前公共分流边界不同。
 
 以下为 **2026-09-29 迁移后完整矩阵实测**：物理 GPU2，AMD Instinct MI308X / gfx942 / 80CU，PTL Enabled/VECTOR,F8；FlyDSL 0.3.1，ROCm PyTorch `2.12.0+rocm7.2.4.gitcf5ea6e.post2`，Triton `3.7.1`。默认 32 档 Decode 与 21 档 Prefill 均完成原正确性校验和性能采样。本轮检查阻止加载仓库 `tests/` 脚本及 SGLang，实际访问次数为 0。
 
@@ -112,6 +125,8 @@ Speedup = Torch compile Total / PyHIP Total; eager cudaPerf, full-row calls, no 
 
 ## 运行 benchmark 与生成报告
 
+测试与 benchmark 均支持 `--shape qwen38|qwen4`，默认 `qwen38`，不改变旧命令的形状。Qwen4 的 CLI 与报告维度已接入；本轮只运行正确性检查，性能测量留待后续。
+
 在仓库根目录、安装好 PyHIP / ROCm PyTorch / FlyDSL 的环境中运行。脚本不依赖 SGLang 安装或 `tests/` 脚本；输入、参考与精度检查来自 `pyhip.testing.gr_read`。每个被计时的配置先完成必要的正确性校验。当前使用固定经验选型，无运行时 autotune；本入口不额外运行 tuner。
 
 ```bash
@@ -120,7 +135,7 @@ python3 benchmarks/gr_read/bench_gr_read_compare.py --gpu 2
 
 # 选择一个阶段或若干行数。
 python3 benchmarks/gr_read/bench_gr_read_compare.py --gpu 2 --phase decode --rows 1 12 17 24 32
-python3 benchmarks/gr_read/bench_gr_read_compare.py --gpu 2 --phase prefill --rows 33 512 2049 4096
+python3 benchmarks/gr_read/bench_gr_read_compare.py --gpu 2 --phase prefill --rows 65 512 2049 4096
 
 # 生成可分享的 Markdown 报告；单独 --md 不启用 P 地址观察器。
 python3 benchmarks/gr_read/bench_gr_read_compare.py --gpu 2 --md /tmp/gr_read_report.md
@@ -147,7 +162,7 @@ python3 benchmarks/gr_read/bench_gr_read_compare.py --gpu 2 --no-baselines
 | [up.py](../../src/pyhip/ops/gr_read/flydsl/up.py) | Prefill M256/M64/M128 Up 编译期特化，以及 decode Up |
 | [helpers.py](../../src/pyhip/ops/gr_read/flydsl/helpers.py) | 原数值与底层辅助函数 |
 
-Decode 对全部 T1–32 按真实 T 编译和缓存，不采用固定七档表。Prefill 保留按真实 T 的现有配置选择，相同配置跨 T 复用编译产物；没有运行时 autotune。
+Decode 对全部 T1–64 按真实 T 编译和缓存，不采用固定七档表。Prefill 保留按真实 T 的现有配置选择，相同配置跨 T 复用编译产物；没有运行时 autotune。
 本轮曾对 prefill 的 pow2 配置选型做同址测试，T2049 回退 34.67%，部分大 batch 回退约 5.2%，因此保留原选型。配置缓存无需以牺牲真实行数的选型为代价。
 
 80CU 上的小 prefill 配置如下：
@@ -165,9 +180,9 @@ Decode 对全部 T1–32 按真实 T 编译和缓存，不采用固定七档表�
 
 ### 框架侧编译预热：MI308X / 80CU 的建议档位
 
-**以下建议对应当前 MI308X、gfx942、80CU、BF16 固定维度版本，覆盖本地输入 T33–65536。** `common.py` 中的配置选择使用该机器上实测校准的 CTA 轮数成本和 tile 参数，是经验公式；中间 T 通过公式选择配置，不表示每个 T 都已实测最优。更换 GPU 型号、可用 CU 数或机器配置后，应重新做正确性与性能实测，再确认选型及预热档位。ROCm、Torch/FlyDSL 版本变化也应复验，不能直接把这张表当作跨机器的最优配置。
+**以下表格针对 Qwen3.8 的 MI308X、gfx942、80CU、BF16 配置，覆盖输入 T65–65536。Qwen4 prefill 当前只需预热其单一配置。** `common.py` 中的配置选择使用该机器上实测校准的 CTA 轮数成本和 tile 参数，是经验公式；中间 T 通过公式选择配置，不表示每个 T 都已实测最优。更换 GPU 型号、可用 CU 数或机器配置后，应重新做正确性与性能实测，再确认选型及预热档位。ROCm、Torch/FlyDSL 版本变化也应复验，不能直接把这张表当作跨机器的最优配置。
 
-框架以最终传给 `gr_read` 的 `x.shape[0]` 为准安排预热：decode 的 T1–32 按实际需要的行数分别预热；prefill 按配置组合复用编译产物。当前 80CU 选型在 T33–65536 内共有 **11 种 Down/Up 配置组合**，可在加载权重后、Graph capture 前，选择每组一个代表 T 调用 `gr_read()`：
+框架以最终传给 `gr_read` 的 `x.shape[0]` 为准安排预热：decode 的 T1–64 按实际需要的行数分别预热；prefill 按配置组合复用编译产物。当前 80CU 选型在 T65–65536 内共有 **11 种 Down/Up 配置组合**，可在加载权重后、Graph capture 前，选择每组一个代表 T 调用 `gr_read()`：
 
 | 建议预热 T | Down M / waves / N splits / BK | Up M / N splits |
 | ---: | --- | --- |
@@ -193,7 +208,7 @@ Decode 对全部 T1–32 按真实 T 编译和缓存，不采用固定七档表�
 import torch
 from pyhip.ops.gr_read import gr_read
 
-# 仅适用于上述 MI308X / 80CU 版本；覆盖 prefill T33–65536。
+# 仅适用于上述 MI308X / 80CU 版本；覆盖 Qwen3.8 prefill T65–65536。
 prefill_warmup_rows = [
     128, 256, 512, 1024, 2048,
     2560, 3072, 4096, 5120, 7680, 10240,
@@ -220,19 +235,19 @@ with torch.cuda.device(packed_down.device), torch.inference_mode():
 
 Benchmark 的 prefill 表分别测 Down、Up、Total 和 Torch compile 完整调用。使用原 `cudaPerf`，默认 10 组独立 buffer、各阶段 2 次预热、10 个样本取中位数；保留逐阶段采样顺序，Torch compile 接在 Total 后面。这张表使用各阶段整组样本的中位数，不是交错 A/B 测量。Total 直接调用 `gr_read(..., output=预分配的Y)`，P 由函数内部申请；Down/Up 单阶段仍使用准备对象的 P。两者工作区地址可能不同，不能用阶段中位数之和代替 Total。权重打包、对象构造、首次编译、参考与校验不计时。没有修改设备设置或剔除长尾。
 
-Prefill 的地址表用 `P_stages` 标识 `reader.partial`。启用 `--output` 后，每条 `scope=total` 的 `sample` 另存当次原生申请的 BF16 `[T,320]` `P_total`，包含 pointer、storage base/offset、mod256/mod4096、shape、dtype，以及相对 X、packed Down/Up 权重、Y 的 `relative_bytes`；通过 `sample` 和 `buffer` 下标关联到这次真实计时调用，不以预热地址代替。观察器在原 `cudaPerf` 上下文外安装/卸载，调用内只收集地址整数，完整元数据和 JSON 在计时结束后生成，不保留 tensor/storage 引用。Eager 采样中的地址读取仍有少量 CPU 工作，导出模式不承诺零观察开销；环境记录的 `protocol.record_total_partials` 标明是否开启。纯打印模式不执行这部分采集。
+Prefill 的地址表用 `P_stages` 标识 `reader.partial`。启用 `--output` 后，每条 `scope=total` 的 `sample` 另存当次原生申请的 BF16 `[T,R]` `P_total`，包含 pointer、storage base/offset、mod256/mod4096、shape、dtype，以及相对 X、packed Down/Up 权重、Y 的 `relative_bytes`；通过 `sample` 和 `buffer` 下标关联到这次真实计时调用，不以预热地址代替。观察器在原 `cudaPerf` 上下文外安装/卸载，调用内只收集地址整数，完整元数据和 JSON 在计时结束后生成，不保留 tensor/storage 引用。Eager 采样中的地址读取仍有少量 CPU 工作，导出模式不承诺零观察开销；环境记录的 `protocol.record_total_partials` 标明是否开启。纯打印模式不执行这部分采集。
 
-表格新增 `Torch compile us / TFLOPS` 和 `Speedup`，其中 **Speedup = Torch compile Total / PyHIP Total**，大于 1 表示 PyHIP 更快；显式传入 `--output` 时，结果及全部样本写入 JSONL。默认显示阶段初始化、逐 batch 准备/检查/时延进度，最后打印两张完整表，不自动创建结果文件或目录。进度实时刷新，均在计时区间外；`--verbose` 可额外显示硬件和详细正确性信息。TFLOPS 两边都按 `4*T*10240*320` 的有效 GEMM 工作量计算。
+表格新增 `Torch compile us / TFLOPS` 和 `Speedup`，其中 **Speedup = Torch compile Total / PyHIP Total**，大于 1 表示 PyHIP 更快；显式传入 `--output` 时，结果及全部样本写入 JSONL。默认显示阶段初始化、逐 batch 准备/检查/时延进度，最后打印两张完整表，不自动创建结果文件或目录。进度实时刷新，均在计时区间外；`--verbose` 可额外显示硬件和详细正确性信息。TFLOPS 两边都按当前形状的 `4*T*K*R` 的有效 GEMM 工作量计算。
 
 两套性能对照集中在一个 `baselines.py` 文件中：Torch 部分保留原输出 Y 的公式和默认 `torch.compile` 选项，对完整 T 一次调用；decode/prefill 使用独立根包装函数保持编译缓存隔离。原按 1024 行分块、返回 P/Y 的正确性参考仍单独保留，不用于计时。
 
 Triton 部分固定本轮已测的 SGLang checkout `1b5e190695300821eff9c393af5cc07a6df949a7`，包含 `8cf5501b6913f57a2e7c8dcee52b625fc8ab23c3` 的 MI308X/80CU 调优，不能称为当前 upstream main。Kernel、launcher、支持范围和 counter 重置逻辑保留，确定性模式改为显式参数，默认 False，不再导入框架配置。来源、原始 SHA256、修改说明放在文件头注释，Apache-2.0 许可证全文放在文件尾注释；本地辅助函数沿用仓库 MIT 许可证。`metadata()` 记录来源版本、当前单文件 SHA256 和 Torch/Triton 版本，无需额外 JSON 或目录。Triton counter 由同设备串行调用共享，基准不并发执行它；atomic 累加按原容差检查，不要求逐位确定性。
 
-权重从同一组原始逻辑值出发：PyHIP 使用自己的 packed Down/Up；每个活动对照实例使用独立的原始连续 BF16 矩阵 `[320,10240]`、`[10240,320]`。两套对照均不接受 PyHIP 的 packed 布局。复制和 packing 均在计时外，X 保持共享；记录各自权重/P/Y 地址，检查所有实际计时输出。移入固定源码和权重副本后的数据作为新一轮基线，原始历史结果不改写。
+权重从同一组原始逻辑值出发：PyHIP 使用自己的 packed Down/Up；每个活动对照实例使用独立的原始连续 BF16 矩阵 `[R,K]`、`[K,R]`。两套对照均不接受 PyHIP 的 packed 布局。复制和 packing 均在计时外，X 保持共享；记录各自权重/P/Y 地址，检查所有实际计时输出。移入固定源码和权重副本后的数据作为新一轮基线，原始历史结果不改写。
 
 默认 BF16 固定形状下，decode T1–16 使用 Triton persistent，T17–32 使用 Torch compile；prefill 使用 Torch compile。结果标为 Frozen baseline，并记录源码及 Torch/Triton 版本。测量从已归一化的 X 开始，不包含 RMSNorm、TP 通信或整个模型。
 
-两个入口都支持 `--phase all/decode/prefill`，默认 all。指定一个 phase 时可用 `--rows` / `--batches`；同时运行两阶段时用 `--decode-rows` 和 `--prefill-rows`。Decode 默认覆盖全部 T1–32，benchmark 的 Down/Up/Total/Frozen baseline 分别捕获 Graph；prefill 的 Graph 开关与采样方式保持原样。
+两个入口都支持 `--phase all/decode/prefill`，默认 all。指定一个 phase 时可用 `--rows` / `--batches`；同时运行两阶段时用 `--decode-rows` 和 `--prefill-rows`。Decode 默认覆盖全部 T1–64，benchmark 的 Down/Up/Total/Frozen baseline 分别捕获 Graph；prefill 的 Graph 开关与采样方式保持原样。
 
 
 ### Decode 与 prefill 的测法不同
@@ -260,7 +275,7 @@ Decode 公式中的 `1000` 是毫秒转微秒，`100` 是独立测试实例数�
 Decode 的 `addresses` JSON 记录同时保留分阶段和 Total Graph 的真实工作区地址：`buffers[i].P_stages` 是 Down/Up 单独测量使用的准备对象 P；`total_calls` 则逐次记录 Total Graph 捕获期间 `gr_read()` 原生申请的内部 P。默认 100 组 buffer、图内两轮，共 200 条 Total 调用记录：
 
 - `call_index` 为图内调用顺序（从 0 开始），`pass_index` 为图内第 0/1 轮，`buffer` 对应 `buffers` 数组下标。
-- `P_total` 包含实际指针、storage base/offset、地址模 256/4096、物理 shape 和 dtype；`logical_shape` 为 decode 的 `[4,T,320]`。
+- `P_total` 包含实际指针、storage base/offset、地址模 256/4096、物理 shape 和 dtype；`logical_shape` 为 decode 的 `[4,T,R]`。
 - `relative_bytes` 记录有符号字节差 `P_minus_X`、`P_minus_WD_packed`、`P_minus_WU_packed`、`P_minus_Y`，便于比较实际工作区布局。
 
 每次捕获调用分别记录，允许原生分配器复用地址，不要求 200 个不同指针。仅在启用 `--output` 时，采集在 Total capture 的该次调用内观察原生分配，只保存数值，不保存 tensor/storage 引用，不改变 P 分配或增加 GPU 操作；预热与计时 replay 不采集。Replay 使用捕获时的地址。纯打印模式直接捕获原调用，不启用地址观察器。旧 JSON 未记录的 Total P 地址无法通过 `P_stages` 推导，不事后补写历史记录。

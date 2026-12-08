@@ -14,9 +14,10 @@ import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, range_constexpr, rocdl
-from pyhip.codegen.flydsl.helpers import cvt_f32_to_bf16, rocdl_aux
+from pyhip.codegen.flydsl.helpers import cvt_f32_to_bf16
 
 from .common import C as HC, H, H as HS, K, R
+from .shapes import QWEN38, QWEN4
 from .helpers import (
     _barrier,
     _ds_read,
@@ -46,13 +47,13 @@ def _load_nt(resource, address, scalar_offset=0, words=4):
     value = rocdl.RawPtrBufferLoadOp(
         fx.Int32.ir_type if words == 1 else ir.VectorType.get([words], fx.Int32.ir_type), resource,
         address.ir_value(), fx.Int32(scalar_offset).ir_value(),
-        aux=rocdl_aux(2)).result
+        aux=ir.IntegerAttr.get(fx.Int32.ir_type, 2)).result
     return fx.Int32(value) if words == 1 else fx.Vector(value)
 
 
 def _store_nt(resource, address, values, scalar_offset=0):
     rocdl.RawPtrBufferStoreOp(values.ir_value(), resource, address.ir_value(),
-    fx.Int32(scalar_offset).ir_value(), aux=rocdl_aux(2))
+    fx.Int32(scalar_offset).ir_value(), aux=ir.IntegerAttr.get(fx.Int32.ir_type, 2))
 
 
 def _pack_y_from_mean(v0, v1):
@@ -62,7 +63,7 @@ def _pack_y_from_mean(v0, v1):
 
 
 @cache
-def make_up(*, n_splits, block_m=256):
+def make_up(*, n_splits, block_m=256, shape=QWEN38):
     """Build the unified Up launcher without queue state, fallbacks, or alternate cache policies.
 
     Each CTA processes 40/n_splits whole H64 groups, with eight H32 packets per group.
@@ -71,6 +72,11 @@ def make_up(*, n_splits, block_m=256):
     Automatic dispatch includes N10/N20 for calibrated small batches and retains N2/N4/N8 elsewhere.
     N40 is selected for calibrated batches up to 512 rows on 80-CU devices.
     """
+    if shape == QWEN4:
+        from .up_r256 import make_up_r256
+        return make_up_r256(n_splits=n_splits, block_m=block_m)
+    if shape != QWEN38:
+        raise ValueError('unsupported GR read shape')
     if block_m not in (64, 128, 256):
         raise ValueError('Up block_m must be 64, 128 or 256')
     if block_m != 256 and n_splits != 40:
@@ -417,9 +423,13 @@ LOG2E = 1.4426950408889634
 
 
 @cache
-def make_decode_up(rows):
+def make_decode_up(rows, *, shape=QWEN38):
+    if shape not in (QWEN38, QWEN4):
+        raise ValueError('unsupported GR read shape')
+    HC, HS, K, R = shape.c, shape.h, shape.k, shape.r
     (bm, un, split, waves) = (16, 128, 4, 4)
-    bk = 32 if 9 <= rows <= 16 or 29 <= rows <= 31 else 160
+    bk = 32 if shape == QWEN4 or 9 <= rows <= 16 or 29 <= rows <= 31 else 160
+    assert R % bk == 0
     # P 紧凑存储为 [4,rows,R]，split 间距为 rows*R；无效行的地址指向整个 P 之外。
     # 图 T24、live=17 时 rows 仍为24：图内 [17,24) 行照常计算，不读取不存在的
     # P 行 [24,32)。四份 partial 的有效行读取顺序和 SiLU high/low 保持不变。

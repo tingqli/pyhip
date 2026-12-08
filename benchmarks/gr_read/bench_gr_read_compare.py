@@ -106,11 +106,7 @@ def dependencies(no_baselines=False):
 
 
 def reference(x, w_down, w_up):
-    import torch
-    x, wd, wu = x.double(), w_down.double(), w_up.double()
-    hidden = torch.nn.functional.silu((x @ wd.T) * 0.25)
-    gates = torch.sigmoid(hidden @ wu.T).reshape(-1, 4, 2560)
-    return (gates * x.reshape(-1, 4, 2560)).mean(dim=1)
+    return testing().decode_reference(x, w_down, w_up)
 
 
 def assert_close(actual, expected, label):
@@ -118,12 +114,8 @@ def assert_close(actual, expected, label):
     torch.testing.assert_close(actual.double(), expected.double(), rtol=1e-2, atol=5e-3, msg=label)
 
 
-def make_inputs(rows, seed):
-    import torch
-    generator = torch.Generator(device='cuda').manual_seed(seed)
-    def randn(*shape):
-        return torch.randn(*shape, dtype=torch.bfloat16, device='cuda', generator=generator)
-    return randn(rows, 10240), randn(320, 10240) * 0.02, randn(10240, 320) * 0.02
+def make_inputs(rows, seed, shape="qwen38"):
+    return testing().make_decode_inputs(rows, seed, shape)
 
 
 def capture(calls):
@@ -241,9 +233,10 @@ class Case:
         from pyhip.ops.gr_read import gr_read
         self.gr_read = gr_read
         self.reader = reader
+        self.shape = reader.shape
         (self.pd, self.pu, self.p, self.y) = (pd, pu, reader.partial, reader.output)
-        self.down = flyc.compile(decode.down_launcher(rows), x.view(-1), pd, self.p, torch.cuda.current_stream(x.device))
-        self.up = flyc.compile(decode.up_launcher(rows), x.view(-1), pu, self.p, self.y.view(-1), torch.cuda.current_stream(x.device))
+        self.down = flyc.compile(decode.down_launcher(rows, shape=self.shape), x.view(-1), pd, self.p, torch.cuda.current_stream(x.device))
+        self.up = flyc.compile(decode.up_launcher(rows, shape=self.shape), x.view(-1), pu, self.p, self.y.view(-1), torch.cuda.current_stream(x.device))
         self.baseline_backend = self.baseline_call = None
         self.baseline_wd = self.baseline_wu = None
         if triton_mix is not None:
@@ -255,7 +248,7 @@ class Case:
     def run(self, scope):
         torch = self.torch
         if scope == 'baseline':
-            self.baseline_y = self.baseline_call(self.x, self.baseline_wd, self.baseline_wu, 4, 2560)
+            self.baseline_y = self.baseline_call(self.x, self.baseline_wd, self.baseline_wu, self.shape.c, self.shape.h)
             return self.baseline_y
         stream = torch.cuda.current_stream(self.x.device)
         if scope == 'down':
@@ -304,13 +297,13 @@ def capture_total_call(case, buffer_index, buffer_count, records):
     torch = case.torch
     if not torch.cuda.is_current_stream_capturing():
         return case.run('total')
-    shape = (4 * case.rows * R,)
+    shape = (4 * case.rows * case.shape.r,)
     with observe_partial_allocations(shape, torch.float32, case.x.device) as partials:
         output = case.run('total')
     call_index = len(records)
     records.append({'call_index': call_index, 'pass_index': call_index // buffer_count,
                     'buffer': buffer_index,
-                    'logical_shape': [4, case.rows, R],
+                    'logical_shape': [4, case.rows, case.shape.r],
                     **partial_address_record(partials, shape, torch.float32,
                                              case.x, case.pd, case.pu, case.y)})
     return output
@@ -335,17 +328,18 @@ def decode_stage_check(case):
     torch = case.torch
     rows = case.rows
     x, wd, wu = case.x.double(), case.wd.double(), case.wu.double()
-    partial = case.p.view(4, rows, 320)
+    partial = case.p.view(4, rows, case.shape.r)
+    split_width = case.shape.k // 4
     case.run('down')
     maximum = 0.0
     for split in range(4):
-        expected = x[:, split * 2560:(split + 1) * 2560] @ wd[:, split * 2560:(split + 1) * 2560].T
+        expected = x[:, split * split_width:(split + 1) * split_width] @ wd[:, split * split_width:(split + 1) * split_width].T
         actual = partial[split, :rows].double()
         torch.testing.assert_close(actual, expected, rtol=2e-5, atol=1e-5)
         maximum = max(maximum, (actual - expected).abs().max().item())
     hidden = torch.nn.functional.silu(partial[:, :rows].double().sum(0) * 0.25)
-    expected = (torch.sigmoid(hidden @ wu.T).reshape(rows, 4, 2560)
-                * x.reshape(rows, 4, 2560)).mean(1)
+    expected = (torch.sigmoid(hidden @ wu.T).reshape(rows, case.shape.c, case.shape.h)
+                * x.reshape(rows, case.shape.c, case.shape.h)).mean(1)
     case.y.fill_(float('nan'))
     case.run('up')
     output_check(torch, case.y, expected, 'isolated Up vs FP64 from actual P')
@@ -366,8 +360,9 @@ def check_timed(cases, scope):
 def benchmark_decode_rows(rows, pairs, args, dep, emit, packed_pairs=None):
     (torch, _, cudaPerf, _, check, prefill, _, _) = dep
     scopes = SCOPES if dep[-1] is not None else SCOPES[:-1]
+    shape = prefill.resolve_shape(getattr(args, "shape", "qwen38"))
     gen = torch.Generator(device='cuda').manual_seed(args.seed + rows)
-    cases = [Case(rows, torch.randn(rows, 10240, device='cuda', dtype=torch.bfloat16, generator=gen), wd, wu, args, dep, packed_pairs[i] if packed_pairs is not None else None) for (i, (wd, wu)) in enumerate(pairs)]
+    cases = [Case(rows, torch.randn(rows, shape.k, device='cuda', dtype=torch.bfloat16, generator=gen), wd, wu, args, dep, packed_pairs[i] if packed_pairs is not None else None) for (i, (wd, wu)) in enumerate(pairs)]
     stage_errors = []
     for (index, c) in enumerate(cases):
         c.run('total')
@@ -420,7 +415,7 @@ def benchmark_decode_rows(rows, pairs, args, dep, emit, packed_pairs=None):
         fp64_check(c, check.reference)
     torch.cuda.synchronize()
     timings = {scope: median(samples) for (scope, samples) in values.items()}
-    result = {'type': 'result', 'rows': rows, 'phase': args.phase, 'mode': 'cuda_graph' if graphs else 'eager', 'baseline_backend': cases[0].baseline_backend, 'median_us': timings, 'speedup_total': timings['baseline'] / timings['total'] if 'baseline' in timings else None, 'changed_input_fp64_passed': True, 'effective_tflops': {s: (2 if s in ('down', 'up') else 4) * rows * 10240 * 320 / (v * 1000000.0) for (s, v) in timings.items()}}
+    result = {'type': 'result', 'rows': rows, 'phase': args.phase, 'mode': 'cuda_graph' if graphs else 'eager', 'baseline_backend': cases[0].baseline_backend, 'median_us': timings, 'speedup_total': timings['baseline'] / timings['total'] if 'baseline' in timings else None, 'changed_input_fp64_passed': True, 'effective_tflops': {s: (2 if s in ('down', 'up') else 4) * rows * shape.k * shape.r / (v * 1000000.0) for (s, v) in timings.items()}}
     emit(result)
     comparison = (f" Frozen({cases[0].baseline_backend})={timings['baseline']:.3f} us speedup={result['speedup_total']:.3f}x"
                   if 'baseline' in timings else " Baseline: not run")
@@ -430,12 +425,14 @@ def benchmark_decode_rows(rows, pairs, args, dep, emit, packed_pairs=None):
 
 def benchmark_prefill_batch(rows, args, emit):
     prefill = testing()
+    shape = prefill.resolve_shape(getattr(args, "shape", "qwen38"))
+    R, C, H = shape.r, shape.c, shape.h
     torch, _, _, cuda_perf = prefill.dependencies()
     compiled_mix = None if args.no_baselines else torch_compile_mix()
     scopes = TIMING_SCOPES[:-1] if args.no_baselines else TIMING_SCOPES
     from pyhip.ops.gr_read import gr_read
     with torch.no_grad():
-        x, wd, wu = prefill.make_inputs(torch, rows, args.seed)
+        x, wd, wu = prefill.make_inputs(torch, rows, args.seed, shape)
         inputs = [x] + [x.clone() for _ in range(args.buffers - 1)]
         # Both implementations rotate over independent weight allocations.
         # Each pair has identical logical values; packing happens only here.
@@ -445,6 +442,7 @@ def benchmark_prefill_batch(rows, args, emit):
         readers = [prefill.prepare_reader(input_x, *pair) for input_x, pair in zip(inputs, weights)]
         expected_p = expected_y = None
         expected_torch = None
+        framework_reference_mismatches = None
         torch_outputs = [None] * args.buffers
         addresses = []
         calls = {scope: [] for scope in scopes}
@@ -474,7 +472,16 @@ def benchmark_prefill_batch(rows, args, emit):
                 if expected_torch is None:
                     expected_torch = torch_outputs[bi].clone()
                 torch.testing.assert_close(torch_outputs[bi], expected_torch, rtol=0, atol=0)
-                prefill.check_close(output, torch_outputs[bi], prefill.OUTPUT_TOLERANCE)
+                if shape.h == 2048:
+                    # Qwen4 acceptance uses an independent oracle. The frozen
+                    # Torch implementation has its own BF16 rounding differences.
+                    if framework_reference_mismatches is None:
+                        _, oracle = prefill.reference_fp64_prefill(input_x, raw_down, raw_up)
+                        prefill.check_close(output, oracle, prefill.OUTPUT_TOLERANCE)
+                        framework_reference_mismatches = int((~torch.isclose(
+                            torch_outputs[bi], oracle, **prefill.OUTPUT_TOLERANCE)).sum())
+                else:
+                    prefill.check_close(output, torch_outputs[bi], prefill.OUTPUT_TOLERANCE)
                 addresses[-1].update({name: tensor_address(tensor) for name, tensor in (
                     ("Torch_X", input_x), ("Torch_W_down", baseline_down), ("Torch_W_up", baseline_up),
                     ("Torch_Y_prepared", torch_outputs[bi]))})
@@ -525,13 +532,15 @@ def benchmark_prefill_batch(rows, args, emit):
                 expected = (expected_torch if scope == "torch_compile" else
                             expected_p if scope == "down" else expected_y)
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-            flops = (2 if scope in ("down", "up") else 4) * rows * 10240 * 320
+            flops = (2 if scope in ("down", "up") else 4) * rows * shape.k * shape.r
             elapsed = median(samples)
             timings[scope] = {"elapsed_us": elapsed, "samples_us": samples, "gemm_FLOPs": flops,
                               "effective_TFLOPS": flops / elapsed / 1e6}
             print(f"  T={rows:5d} Down M{dm}/W{dw}/N{dn}/BK{dk} / Up M{um}/N{un} "
                   f"{scope}: {elapsed:.3f} us", flush=True)
         return {"complete": True, "rows": rows, "down_n_splits": dn,
+                "accuracy_reference": "independent_fp64" if shape.h == 2048 else "torch_bf16",
+                "torch_vs_fp64_mismatched_elements": framework_reference_mismatches,
                 "down_block_m": dm, "down_num_waves": dw, "down_block_k": dk,
                 "up_block_m": um, "n_splits": un, "timings": timings,
                 "buffers": args.buffers, "warmup_each": args.warmup, "samples_each": args.iters,
@@ -607,10 +616,11 @@ def time_graph(graph, calls, samples):
 
 
 def benchmark_decode_total(rows, pairs, args, emit):
+    shape = testing().resolve_shape(getattr(args, "shape", "qwen38"))
     import torch
     from pyhip.ops.gr_read.flydsl import GRReadDecode, prepare_weights
     gen = torch.Generator(device="cuda").manual_seed(args.seed + rows)
-    xs = [torch.randn(rows, 10240, device="cuda", dtype=torch.bfloat16, generator=gen) for _ in pairs]
+    xs = [torch.randn(rows, shape.k, device="cuda", dtype=torch.bfloat16, generator=gen) for _ in pairs]
     readers = [GRReadDecode(rows, *prepare_weights(wd, wu)) for wd, wu in pairs]
     emit({"type": "addresses", "rows": rows, "buffers": [
         {name: {"pointer": t.data_ptr(), "storage_offset": t.storage_offset(), "mod4096": t.data_ptr() % 4096}
@@ -635,7 +645,7 @@ def benchmark_decode_total(rows, pairs, args, emit):
         assert_close(r.output, reference(x, wd, wu), f"T={rows}: changed-input FP64")
     latency = median(timings)
     result = {"type": "result", "rows": rows, "median_us": latency, "fp64_passed": True,
-              "effective_tflops": 4 * rows * 10240 * 320 / (latency * 1e6)}
+              "effective_tflops": 4 * rows * shape.k * shape.r / (latency * 1e6)}
     emit(result)
     print(f"T={rows:2}  H64 final Graph: {latency:8.3f} us  {result['effective_tflops']:.3f} effective TFLOPS", flush=True)
     return result
@@ -644,6 +654,7 @@ def benchmark_decode_total(rows, pairs, args, emit):
 def parse_args(argv=None):
     checks = testing()
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--shape', choices=('qwen38', 'qwen4'), default='qwen38')
     parser.add_argument('--phase', choices=('all', 'decode', 'prefill'), default='all')
     parser.add_argument('--gpu', type=int, default=0)
     parser.add_argument('--no-baselines', action='store_true', help='skip frozen performance baselines in both phases; accuracy references still run')
@@ -695,7 +706,7 @@ def emit_record(stream, phase, record):
 
 
 def run_decode(args, emit):
-    local = SimpleNamespace(phase='decode', gpu=args.gpu, seed=args.decode_seed,
+    local = SimpleNamespace(phase='decode', shape=args.shape, gpu=args.gpu, seed=args.decode_seed,
                             weights=args.decode_weights, rounds=args.decode_rounds,
                             samples=args.decode_samples, warmup=2,
                             amd_smi=args.amd_smi, verbose=args.verbose,
@@ -711,7 +722,7 @@ def run_decode(args, emit):
         raise RuntimeError('decode comparison requires a ROCm GPU')
     prefill.warn_architecture(torch, 0)
     props = torch.cuda.get_device_properties(0)
-    emit({'type': 'environment', 'torch': torch.__version__, 'hip': torch.version.hip,
+    emit({'type': 'environment', 'shape': args.shape, 'torch': torch.__version__, 'hip': torch.version.hip,
           'gpu': props.name, 'arch': props.gcnArchName, 'compute_units': props.multi_processor_count,
           'protocol': {'weights': local.weights, 'rounds': local.rounds, 'samples': local.samples,
                        'seed': local.seed, 'graph_passes': 2, 'replays_per_sample': 3, 'mode': 'cuda_graph',
@@ -722,7 +733,7 @@ def run_decode(args, emit):
     results = []
     with torch.inference_mode():
         print(f"Decode: preparing {local.weights} shared weight pairs...", flush=True)
-        pairs = [check.make_inputs(1, local.seed + i)[1:] for i in range(local.weights)]
+        pairs = [check.make_inputs(1, local.seed + i, local.shape)[1:] for i in range(local.weights)]
         from pyhip.ops.gr_read.flydsl import prepare_weights
         packed_pairs = [prepare_weights(wd, wu) for wd, wu in pairs]
         emit({'type': 'weight_preparation', 'pairs': len(pairs), 'packing_calls': len(pairs),
@@ -739,7 +750,7 @@ def run_decode(args, emit):
 
 def run_prefill(args, emit, *, check=True):
     prefill = testing()
-    local = SimpleNamespace(gpu=args.gpu, seed=args.prefill_seed, buffers=args.prefill_buffers,
+    local = SimpleNamespace(shape=args.shape, gpu=args.gpu, seed=args.prefill_seed, buffers=args.prefill_buffers,
                             warmup=args.prefill_warmup, iters=args.prefill_iters,
                             amd_smi=args.amd_smi, verbose=args.verbose, no_baselines=args.no_baselines,
                             record_partials=args.output is not None)
@@ -747,7 +758,7 @@ def run_prefill(args, emit, *, check=True):
           f"{local.warmup} warmup calls, {local.iters} eager samples/scope. Loading runtime...", flush=True)
     torch, _, _, _ = prefill.dependencies()
     props = torch.cuda.get_device_properties(0)
-    emit({'type': 'environment', 'torch': torch.__version__, 'hip': torch.version.hip,
+    emit({'type': 'environment', 'shape': args.shape, 'torch': torch.__version__, 'hip': torch.version.hip,
           'gpu': props.name, 'arch': props.gcnArchName, 'compute_units': props.multi_processor_count,
           'protocol': {'buffers': local.buffers, 'warmup': local.warmup, 'iters': local.iters,
                        'seed': local.seed, 'scope_order': list(TIMING_SCOPES[:-1] if args.no_baselines else TIMING_SCOPES), 'mode': 'eager',
@@ -796,7 +807,8 @@ def write_markdown_report(path, args, results, environments, hardware, started_a
     stream = io.StringIO()
     with redirect_stdout(stream):
         print('# GR read performance report\n')
-        print(f'Run started: {started_at}. Dimensions: BF16 X[T,10240], C=4, H=2560, R=320.\n')
+        shape = testing().resolve_shape(getattr(args, 'shape', 'qwen38'))
+        print(f'Run started: {started_at}. Dimensions: BF16 X[T,{shape.k}], C={shape.c}, H={shape.h}, R={shape.r}.\n')
         print('Total calls `gr_read(..., output=out)` with an internally allocated P. '
               'Packing, compilation and correctness checks are outside timing.\n')
         if hardware is not None:

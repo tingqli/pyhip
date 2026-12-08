@@ -1,0 +1,144 @@
+# SPDX-License-Identifier: MIT
+"""FP64 oracle and rounding-boundary regressions for Qwen4 prefill."""
+import json
+import math
+import os
+from pathlib import Path
+
+import pytest
+import torch
+
+from pyhip.testing.gr_read import (
+    DOWN_TOLERANCE, OUTPUT_TOLERANCE, reference_fp64_prefill, round_fp64_to_bf16,
+)
+
+
+def midpoint_cases():
+    # Every positive finite BF16 interval, including subnormals, plus its negative.
+    codes = torch.arange(0x7F7F, dtype=torch.int16)
+    low = codes.view(torch.bfloat16).double()
+    high = (codes + 1).view(torch.bfloat16).double()
+    midpoint = (low + high) * 0.5
+    below = torch.nextafter(midpoint, torch.full_like(midpoint, -math.inf))
+    above = torch.nextafter(midpoint, torch.full_like(midpoint, math.inf))
+    even = torch.where((codes & 1) == 0, low, high)
+    values = torch.cat((below, midpoint, above))
+    expected = torch.cat((low, even, high)).bfloat16()
+    return torch.cat((values, -values)), torch.cat((expected, -expected))
+
+
+def test_fp64_oracle_direct_rounding():
+    values, expected = midpoint_cases()
+    actual = round_fp64_to_bf16(values)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+    # This is the double-rounding defect that an ordinary cast would miss.
+    assert not torch.equal(values.bfloat16(), expected)
+
+
+@pytest.fixture
+def gpu():
+    if torch.version.hip is None or not torch.cuda.is_available():
+        pytest.skip('ROCm GPU required')
+    with torch.inference_mode():
+        yield torch.device('cuda', torch.cuda.current_device())
+
+
+def test_fp64_kernel_direct_rounding(gpu):
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+    from pyhip.ops.gr_read.flydsl.precision import bf16_rne_f64
+
+    @flyc.kernel
+    def convert(X: fx.Tensor, Y: fx.Tensor, count: fx.Int64):
+        i = fx.Int64(fx.block_idx.x) * 256 + fx.thread_idx.x
+        if i < count:
+            fx.memref_store(bf16_rne_f64(fx.memref_load(X, i)), Y, i)
+
+    @flyc.jit
+    def launch(X: fx.Tensor, Y: fx.Tensor, count: fx.Int64, stream: fx.Stream):
+        convert(X, Y, count).launch(grid=((count + 255) // 256, 1, 1), block=(256, 1, 1), stream=stream)
+
+    values, expected = midpoint_cases()
+    special = torch.tensor([0., -0., math.inf, -math.inf, math.nan,
+                            math.ldexp(1., 128), -math.ldexp(1., 128)], dtype=torch.float64)
+    x = torch.cat((values, special)).to(gpu)
+    y = torch.empty(x.shape, dtype=torch.bfloat16, device=gpu)
+    launch(x, y, len(x), torch.cuda.current_stream(gpu))
+    assert torch.equal(y[:len(expected)].cpu().view(torch.int16), expected.view(torch.int16))
+    torch.testing.assert_close(y[len(expected):].cpu(), special.bfloat16(), rtol=0, atol=0, equal_nan=True)
+    assert int(y[len(expected)+1].view(torch.int16)) == -32768  # negative zero
+
+
+def test_silu_all_bf16_inputs(gpu):
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+    from pyhip.ops.gr_read.flydsl.precision import silu_quarter_bf16
+
+    @flyc.kernel
+    def activate(X: fx.Tensor, Y: fx.Tensor):
+        i = fx.block_idx.x * 256 + fx.thread_idx.x
+        fx.memref_store(silu_quarter_bf16(fx.memref_load(X, i)), Y, i)
+
+    @flyc.jit
+    def launch(X: fx.Tensor, Y: fx.Tensor, stream: fx.Stream):
+        activate(X, Y).launch(grid=(256, 1, 1), block=(256, 1, 1), stream=stream)
+
+    x = torch.arange(-32768, 32768, dtype=torch.int32, device=gpu).to(torch.int16).view(torch.bfloat16)
+    y = torch.empty_like(x)
+    launch(x, y, torch.cuda.current_stream(gpu))
+    expected = round_fp64_to_bf16(torch.nn.functional.silu(x.double() * 0.25))
+    torch.testing.assert_close(y, expected, rtol=0, atol=0, equal_nan=True)
+    assert y[x == 23.75].item() == 5.90625  # old approximate reciprocal gave 5.9375
+
+
+@pytest.mark.parametrize('rows', (1, 65))
+def test_qwen4_down_midpoint_cancellation(gpu, rows):
+    from pyhip.ops.gr_read import prepare_weights
+    from pyhip.ops.gr_read.flydsl import GRReadPrefill
+    x = torch.zeros((rows, 8192), dtype=torch.bfloat16, device=gpu)
+    wd = torch.zeros((256, 8192), dtype=torch.bfloat16, device=gpu)
+    wu = torch.zeros((8192, 256), dtype=torch.bfloat16, device=gpu)
+    x[:, 0], x[:, 32], x[:, 64] = 1., 0.0625, math.ldexp(1., -24)
+    wd[:2, 0], wd[:2, 32] = -18.5, -1.
+    wd[0, 64], wd[1, 64] = -1., 1.
+    reader = GRReadPrefill(rows, *prepare_weights(wd, wu))
+    reader.run_down(x)
+    expected, _ = reference_fp64_prefill(x, wd, wu)
+    torch.testing.assert_close(reader.partial, expected, rtol=0, atol=0)
+    assert expected[0, 0] != expected[0, 1], 'the sub-FP32-ulp term selects opposite BF16 neighbors'
+
+
+@pytest.mark.parametrize('rows,prefix,row,col,field', (
+    (128, 'layers.31.mlp_hyper_connection', 70, 61, 'p'),
+    (16384, 'layers.0.mlp_hyper_connection', 4786, 9, 'y'),
+))
+def test_checkpoint_rounding_regressions(gpu, rows, prefix, row, col, field):
+    from safetensors import safe_open
+    from pyhip.ops.gr_read import gr_read, prepare_weights
+    from pyhip.ops.gr_read.flydsl import GRReadPrefill
+    model = Path(os.environ.get('PYHIP_GR_READ_MODELS', '/models')) / 'Qwen4-35B-A3B'
+    if not (model / 'model.safetensors.index.json').exists():
+        pytest.skip(f'checkpoint not available: {model}')
+    index = json.loads((model / 'model.safetensors.index.json').read_text())['weight_map']
+    key = 'model.language_model.' + prefix + '.input_mix_weight_down.weight'
+    keys = sorted(k for k in index if k.startswith('model.language_model.') and k.endswith('input_mix_weight_down.weight'))
+    generator = torch.Generator(device=gpu).manual_seed(7300 + rows)
+    for _ in range(keys.index(key) + 1):
+        x = torch.randn((rows, 8192), dtype=torch.bfloat16, device=gpu, generator=generator)
+    offset = row // 1024 * 1024
+    x = x[offset:offset+1024].clone()
+    raw = []
+    for name in (key, key.replace('_down.', '_up.')):
+        with safe_open(model / index[name], framework='pt', device='cpu') as f:
+            raw.append(f.get_tensor(name).to(gpu))
+    wd, wu = raw
+    pd, pu = prepare_weights(wd, wu)
+    reader = GRReadPrefill(len(x), pd, pu)
+    actual = reader(x)
+    p_ref, y_ref = reference_fp64_prefill(x, wd, wu)
+    torch.testing.assert_close(reader.partial, p_ref, **DOWN_TOLERANCE)
+    torch.testing.assert_close(actual, y_ref, **OUTPUT_TOLERANCE)
+    torch.testing.assert_close(gr_read(x, pd, pu), actual, rtol=0, atol=0)
+    # The original failing coordinate also gets an explicit assertion.
+    got, expected = (reader.partial, p_ref) if field == 'p' else (actual, y_ref)
+    torch.testing.assert_close(got[row-offset, col], expected[row-offset, col], **(DOWN_TOLERANCE if field == 'p' else OUTPUT_TOLERANCE))
