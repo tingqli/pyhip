@@ -6,6 +6,45 @@
 
 ## 运行
 
+默认完整精度入口：
+
+```bash
+./scripts/test_gr_read_accuracy.sh
+
+# 可从任意目录执行；双卡检查使用物理 GPU2,3，其余检查使用 GPU2。
+/app/pyhip/scripts/test_gr_read_accuracy.sh --gpus 2,3 --output-dir /tmp/gr-read-accuracy-run1
+
+# 单 GPU 主机可以这样运行；跨设备分支不会执行。
+./scripts/test_gr_read_accuracy.sh --gpu 0
+
+# 模型目录不同，或者明确只检查随机权重和非 checkpoint 回归。
+./scripts/test_gr_read_accuracy.sh --models-root /path/to/models
+./scripts/test_gr_read_accuracy.sh --skip-model-weights
+```
+
+无参数默认依次运行：
+
+1. 整个 `tests/ops/gr_read` pytest，包含两种 shape、数值边界、guard、Graph/stream/device、packing、三份 checkpoint 的主干/MTP 抽样及测试入口回归。默认 GPU0,1，跨设备分支也执行。
+2. 两种 shape 各自完整的 `--phase all --scope all --check-only`：decode T1–64、每档 2 对权重，检查 Down/Up/Total 和 live-prefix/padding replay；prefill 为 [性能入口列出的 21 档 T](../../../benchmarks/gr_read/readme.md#运行-benchmark-与生成报告)，逐档检查 P/Y。这部分补足 pytest 的 batch 抽样，不做计时。
+3. `Qwen4-35B-A3B` 主干全部 81 对 HC 权重 × T65/128/512/1024/4096/8192/16384，共 567 例。
+4. `Qwen4-35B-A3B-FP8` 主干全部 81 对 BF16 HC 权重 × T128/4096/16384，共 243 例。
+
+后两步共 **810 个真实权重/shape 组合**，X 为随机 BF16；P/Y 对照独立 FP64 oracle，并检查 public/stage 输出逐位一致。RNG 沿用 seed=`7300+T`，权重按 down key 排序。主干为 80 对 attention/MLP 加 final mixer，MTP 由 pytest 抽样覆盖。P/Y 保持原容差，报告额外记录 P 是否逐位一致。Qwen3.8 保留现有兼容性验收路径，Qwen4 的 FP64 舍入规则见下文。
+
+默认模型根目录为 `PYHIP_GR_READ_MODELS` 或 `/models`，要求三份 checkpoint 都存在；缺失会报错。只有显式 `--skip-model-weights` 才排除 checkpoint pytest 和 810 例扩展检查，并在日志注明，不能算真实权重验收通过。普通 pytest 的 checkpoint 缺失 skip 行为仍保持。脚本不安装依赖，不更改 GPU 设置。
+
+默认报告位于新建的 `/tmp/pyhip-gr-read-accuracy.*` 目录：`console.log`、`pytest.xml`、`accuracy.qwen38.jsonl`、`accuracy.qwen4.jsonl`、`weights.qwen4.json`、`weights.qwen4-fp8.json`。使用 `--output-dir` 时必须给新目录。出错立即停止并返回非零状态，保留日志；权重 JSON 的 `complete` 仅在全部通过后置为 true，并记录预期/完成例数、容差、环境和源码 SHA256。纯精度入口不检查 GPU 空闲，不做性能采样。
+
+扩展检查已放入本仓库，不依赖私有实验目录，也可以单独复现：
+
+```bash
+python3 tests/ops/gr_read/check_model_weights.py --gpu 0 \
+  --model /models/Qwen4-35B-A3B --output /tmp/qwen4-weights-new.json
+python3 tests/ops/gr_read/check_model_weights.py --gpu 0 \
+  --model /models/Qwen4-35B-A3B-FP8 --rows 128 4096 16384 \
+  --output /tmp/qwen4-fp8-weights-new.json
+```
+
 在仓库根目录、已安装 ROCm PyTorch/FlyDSL 的环境中运行：
 
 ```bash
@@ -71,6 +110,12 @@ python3 tests/ops/gr_read/test_gr_read.py --phase prefill --rows 128 --check-onl
 Qwen4 prefill 的验收基准是 `reference_fp64_prefill`：原始权重的 FP64 dot → 直接 RNE 为 BF16 D → FP64 SiLU(D/4) → 直接 RNE 为 BF16 P → FP64 Up/sigmoid/branch mean → 直接 RNE 为 BF16 Y。Up logits 不增加 BF16 舍入。Oracle 用二进制幂缩放和 `torch.round` 实现 RNE，与 kernel 的位运算实现独立；避免普通 FP64→BF16 cast 经 FP32 造成两次舍入。
 
 Qwen4 Down kernel 现使用 FP64 MFMA 和 FP64 SiLU，P/Y 仍是 BF16，preshuffle 布局不变。`reference_bf16` 原函数保留用于 Torch 框架差异检查；`reference_prefill` 仅对 Qwen4 选择 FP64 oracle。原 P/Y 容差分别为 `rtol=0.015625, atol=2e-5` 和 `rtol=0.01, atol=0.005`，没有放宽。Decode 的 FP64 数学 reference 和 Qwen3.8 验收路径保持原样。
+
+Qwen4 prefill Down 统一使用高半字 LDS 读取，将 BF16 的 16 个原始位放到 FP32 高半字，再由硬件精确扩展到 FP64；同时用单块 K32 loop-carried 预取和四步转换分组隐藏等待，末块单独处理。没有改变 FP64 的 K 累加顺序。
+
+LDS 高半字读取的低 16 位现在由上一轮 FP64 操作数的低字提供，首次初始化为零。有限 FP32 精确扩展到 FP64 后至少有 29 个低尾数位为零，读取指令覆盖高 16 位后，仍得到新 BF16 的精确 FP32 位模式；没有引入额外浮点舍入。回归用全部 65,536 种 BF16 编码、四轮变化输入验证 FP32 位模式、有限值 FP64 位模式、正负零、无穷及 NaN，覆盖跨迭代复用。
+
+T319/320/321 的 Graph/guard/NaN padding 检查覆盖当前 load/store 顺序切换；T1023/1024/1025、双 shape/cache、非零 storage offset 和跨设备/stream 检查继续保留。最初三块和最后三块 K32 的中点抵消检查验证 prologue/epilogue 不漏块、不重复块，并保留 sub-FP32-ulp 项。转换和 kernel 数值门槛均未放宽。
 
 以下是 Qwen3.8 原数值路径及历史验收记录。
 

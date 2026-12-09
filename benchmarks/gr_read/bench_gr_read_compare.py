@@ -8,7 +8,7 @@ created unless --output or --md is supplied. See readme.md for integration and
 the measured MI308X performance snapshot.
 """
 import argparse
-from contextlib import contextmanager, nullcontext, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from datetime import datetime, timezone
 from functools import cache
 import gc
@@ -654,7 +654,8 @@ def benchmark_decode_total(rows, pairs, args, emit):
 def parse_args(argv=None):
     checks = testing()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--shape', choices=('qwen38', 'qwen4'), default='qwen38')
+    parser.add_argument('--shape', choices=('qwen38', 'qwen4', 'all'), default='qwen38',
+                        help='all runs both shapes sequentially with one startup hardware check')
     parser.add_argument('--phase', choices=('all', 'decode', 'prefill'), default='all')
     parser.add_argument('--gpu', type=int, default=0)
     parser.add_argument('--no-baselines', action='store_true', help='skip frozen performance baselines in both phases; accuracy references still run')
@@ -671,8 +672,8 @@ def parse_args(argv=None):
     parser.add_argument('--prefill-seed', type=int, default=131)
     parser.add_argument('--settle-seconds', type=float, default=2.0, help='wait once before the startup hardware check')
     parser.add_argument('--amd-smi', type=Path)
-    parser.add_argument('--output', type=Path, help='optional new JSONL file; default: progress and tables on console')
-    parser.add_argument('--md', type=Path, help='optional new Markdown performance report')
+    parser.add_argument('--output', type=Path, help='optional new JSONL file; --shape all inserts .qwen38/.qwen4 before the suffix')
+    parser.add_argument('--md', type=Path, help='optional new Markdown report; --shape all inserts .qwen38/.qwen4 before the suffix')
     parser.add_argument('--verbose', action='store_true', help='also print hardware and detailed correctness diagnostics')
     for name in ('weights', 'rounds', 'samples', 'buffers', 'warmup', 'iters', 'seed'):
         parser.add_argument('--' + name, type=int, help='single-phase compatibility option')
@@ -691,7 +692,28 @@ def parse_args(argv=None):
     if min(counts) < 1 or args.gpu < 0 or args.prefill_warmup < 0 or args.settle_seconds < 0 or not __debug__:
         parser.error('positive counts, nonnegative GPU/warmup/settling required; do not use python -O')
     checks.validate_report_paths(parser, args.output, args.md)
+    paths = []
+    for run in benchmark_runs(args):
+        checks.validate_report_paths(parser, run.output, run.md)
+        paths.extend(path.resolve() for path in (run.output, run.md) if path is not None)
+    if len(paths) != len(set(paths)):
+        parser.error('all generated report paths must be distinct')
     return args
+
+
+def benchmark_runs(args):
+    """Expand shapes without changing the historical single-shape defaults."""
+    runs = []
+    for shape in ('qwen38', 'qwen4') if args.shape == 'all' else (args.shape,):
+        local = SimpleNamespace(**vars(args))
+        local.shape = shape
+        if args.shape == 'all':
+            for name in ('output', 'md'):
+                path = getattr(args, name)
+                if path is not None:
+                    setattr(local, name, path.with_name(f'{path.stem}.{shape}{path.suffix}'))
+        runs.append(local)
+    return runs
 
 
 def emit_record(stream, phase, record):
@@ -889,10 +911,26 @@ def run_benchmarks(args, emit, *, prefill_checked=False, hardware_checked=False,
 def main(argv=None):
     args = parse_args(argv)
     testing().prepare_cli_environment(args)
-    if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-    with (args.output.open('x') if args.output else nullcontext()) as stream:
-        run_benchmarks(args, lambda phase, record: emit_record(stream, phase, record))
+    runs = benchmark_runs(args)
+    with ExitStack() as stack:
+        streams = {}
+        for run in runs:
+            if run.output is not None:
+                run.output.parent.mkdir(parents=True, exist_ok=True)
+            streams[run.shape] = stack.enter_context(run.output.open('x')) if run.output else None
+
+        def emit_setup(phase, record):
+            for run in runs:
+                emit_record(streams[run.shape], phase, {**record, 'shape': run.shape})
+
+        # One gate for the entire process, before any shape performs GPU work.
+        hardware = benchmark_entry_gate(args, emit_setup)
+        for run in runs:
+            print(f'\n=== GR read {run.shape}: {run.phase} ===', flush=True)
+            run_benchmarks(run, lambda phase, record: emit_record(
+                streams[run.shape], phase, {**record, 'shape': run.shape}),
+                hardware_checked=True, startup_hardware=hardware)
+            testing().release_buffers()
     return 0
 
 

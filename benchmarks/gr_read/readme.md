@@ -13,6 +13,12 @@ Qwen4 prefill 以独立 FP64 参考验收，保留 BF16 D/P/Y 边界和未舍入
 
 当前 Down 保留每 lane K8 的 16-byte 读取，改用总计 9 KiB、按 wave 分区的 LDS 暂存及 BF16 读取恢复 K4 次序，保持原 packed 布局与 FP64 累加顺序。Profiler 依据、无效尝试、完整验收及公共入口性能持续记录在 [优化记录](optimization_notes.md)；T4096 的同设备 Graph 对照相对向量读取版 `eaa1a19` 进一步提升约 1.54×。
 
+Qwen4 prefill 现统一使用高半字 LDS 读取、单块 K32 预取和四步 FP64 转换分组：第一块在循环前加载，下一块通过真实 loop-carried 状态传递，与当前块 MFMA 重叠；末块单独处理，避免读到 K256。转换结果的生存期锚点和编译调度屏障减少过早使用预取数据的情况。仍只发射一个 Down 和一个 Up，M16/W4/N4/BK32、9 KiB LDS、preshuffle 和舍入规则均不变。
+
+当前进一步复用 FP64 操作数低字中的零位，使高半字 LDS 读取无需每个 K32 tile 清零目标寄存器。T≤320 保留较早发出下一块 load 的顺序；T≥321 先把当前 packet 写入 LDS，再发出下一次 load，消除 packet 的循环拷贝。选择在 host 入口完成，不增加 GPU kernel。阈值来自本机 gfx942/80 CU 的实测。
+
+相对上一轮统一 pipeline，81 对真实权重的同设备公共 Graph A/B：T65/T128 再提升约 1.036×/1.029×，T321/T512 约 1.320×/1.272×，T4096/T16384 约 1.056×/1.042×。测量协议、原始样本及未采用的 scalar offset、双 tile 展开等方案见 [优化记录](optimization_notes.md)。
+
 功能验证环境为 ROCm gfx942、MI308X / 80CU。其他 ROCm 架构发出 warning 后继续尝试执行；实际编译、执行或精度错误正常报错。`GRReadPrefill` 与 `GRReadDecode` 保留供分阶段检查及已有调用兼容；业务调用使用统一函数。
 
 ## 最小接入
@@ -127,13 +133,38 @@ Speedup = Torch compile Total / PyHIP Total; eager cudaPerf, full-row calls, no 
 
 ## 运行 benchmark 与生成报告
 
-测试与 benchmark 均支持 `--shape qwen38|qwen4`，默认 `qwen38`，不改变旧命令的形状。Qwen4 的 CLI 与报告维度已接入；本轮只运行正确性检查，性能测量留待后续。
+默认全测入口是仓库根目录下的两个 shell 脚本，也可以从其他目录用绝对路径执行：
+
+```bash
+# 性能：默认物理 GPU0，两种 shape、两个阶段、全部默认 batch 和固定性能对照。
+./scripts/test_gr_read_perf.sh
+
+# 精度：默认物理 GPU0,1，完整 pytest、两种 shape 的全部默认 batch、810 个真实权重组合。
+./scripts/test_gr_read_accuracy.sh
+
+# 选择 GPU 和新的报告目录。
+./scripts/test_gr_read_perf.sh --gpu 2 --output-dir /tmp/gr-read-perf-run1
+./scripts/test_gr_read_accuracy.sh --gpus 2,3 --output-dir /tmp/gr-read-accuracy-run1
+```
+
+“全部”指以下固定矩阵，不是所有可能的 T：每种 shape 的 decode T=1..64，以及 prefill T=65/96/128/256/512/1024/2048/4096/8192/10240/12288/16384/20480/24576/28672/30720/32768/36864/49152/61440/65536，共 **170 个 shape/phase/T 性能配置**。每档测 Down、Up、公共 Total 和固定对照。默认 decode 为 100 对权重、3×7 个 Graph 样本；prefill 为 10 个 buffer、2 次预热、10 次 eager 样本。Qwen4 BF16 与 FP8 checkpoint 的 HC 都是相同尺寸的 BF16 算子，因此性能测两种尺寸；精度另读两份 checkpoint 验证。
+
+性能脚本使用随机 BF16 X/权重，不需要 `/models`。这与优化记录里 **81 对真实权重、Graph A/B** 的测量协议不同，不能直接将时间互相比作优化收益。首次执行包括 JIT 和固定对照编译，完整矩阵可能耗时较长。
+
+报告默认保存到新建的 `/tmp/pyhip-gr-read-perf.*` 目录，包含 `console.log`、`perf.qwen38.jsonl` / `.md` 和 `perf.qwen4.jsonl` / `.md`。精度报告见 [精度入口说明](../../tests/ops/gr_read/readme.md)。两个脚本都不覆盖已有目录或报告，任何步骤失败都返回非零退出码；`--help` 查看选项。
+
+性能脚本可以追加原 benchmark 参数，例如 `--shape qwen4 --phase prefill`、`--no-baselines` 或 batch/采样参数。`--output-dir` 统一管理报告路径，不在脚本中单独传 `--output` / `--md`。指定单一 shape 时报告名为 `perf.jsonl` / `perf.md`。
+
+下面保留 Python 原入口。测试 CLI 的 `--shape qwen38|qwen4` 和 benchmark 默认仍为 `qwen38`，不改变旧命令的形状。benchmark 新增 `--shape all`，同一进程顺序测量两种尺寸，共享唯一一次启动硬件检查；报告路径会在扩展名前加 `.qwen38` / `.qwen4`，所有目标路径在 GPU 工作前检查。
 
 在仓库根目录、安装好 PyHIP / ROCm PyTorch / FlyDSL 的环境中运行。脚本不依赖 SGLang 安装或 `tests/` 脚本；输入、参考与精度检查来自 `pyhip.testing.gr_read`。每个被计时的配置先完成必要的正确性校验。当前使用固定经验选型，无运行时 autotune；本入口不额外运行 tuner。
 
 ```bash
-# 默认完整矩阵，控制台打印 Decode 和 Prefill 性能表。
+# 默认 Qwen3.8 完整矩阵，控制台打印 Decode 和 Prefill 性能表。
 python3 benchmarks/gr_read/bench_gr_read_compare.py --gpu 2
+
+# 两种 shape 完整矩阵；等价于性能脚本的默认工作集。
+python3 benchmarks/gr_read/bench_gr_read_compare.py --gpu 2 --shape all
 
 # 选择一个阶段或若干行数。
 python3 benchmarks/gr_read/bench_gr_read_compare.py --gpu 2 --phase decode --rows 1 12 17 24 32

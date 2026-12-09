@@ -91,16 +91,77 @@ def test_silu_all_bf16_inputs(gpu):
     assert y[x == 23.75].item() == 5.90625  # old approximate reciprocal gave 5.9375
 
 
-@pytest.mark.parametrize('rows', (1, 65))
-def test_qwen4_down_midpoint_cancellation(gpu, rows):
+def test_high_half_lds_all_bf16_encodings(gpu):
+    """Every BF16 encoding stays exact as converted low words seed later reads."""
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+    from flydsl.expr import range_constexpr
+    from pyhip.ops.gr_read.flydsl.down_r256 import _load_lds_bf16_as_f32, _wait_lds
+
+    @fx.struct
+    class Shared:
+        data: fx.Array[fx.BFloat16, 2048, 16]
+
+    @flyc.kernel(known_block_size=[64, 1, 1])
+    def convert(X: fx.Tensor, Bits: fx.Tensor, Double: fx.Tensor):
+        tid = fx.thread_idx.x
+        begin = fx.block_idx.x * 2048 + tid * 32
+        shared = fx.SharedAllocator().allocate(Shared).peek()
+        elements = shared.data.view(fx.make_layout(2048, 1))
+        base = fx.Int32(fx.ptrtoint(shared.data.ptr)) + tid * 64
+        low_words = [fx.Int32(0) for _ in range_constexpr(32)]
+        for phase, state in range(fx.Index(0), fx.Index(4), fx.Index(1), init=low_words):
+            for j in range_constexpr(32):
+                source = (begin + j + fx.Int32(phase) * 17321) & 65535
+                fx.memref_store(fx.memref_load(X, source), elements, tid * 32 + j)
+            _wait_lds()
+            next_low_words = []
+            for half in range_constexpr(2):
+                values = _load_lds_bf16_as_f32(
+                    base + half * 4, base + half * 4 + 2,
+                    [fx.Int32(state[half * 16 + i]) for i in range_constexpr(16)])
+                for j in range_constexpr(8):
+                    for k in range_constexpr(2):
+                        value = values[j * 2 + k]
+                        converted = value.to(fx.Float64)
+                        offset = begin + j * 4 + half * 2 + k
+                        fx.memref_store(value.bitcast(fx.Int32), Bits, (phase, offset))
+                        fx.memref_store(converted, Double, (phase, offset))
+                        next_low_words.append(converted.bitcast(fx.Uint64).to(fx.Int32))
+            result = yield next_low_words
+
+    @flyc.jit
+    def launch(X: fx.Tensor, Bits: fx.Tensor, Double: fx.Tensor, stream: fx.Stream):
+        convert(X, Bits, Double).launch(grid=(32, 1, 1), block=(64, 1, 1), stream=stream)
+
+    raw = torch.arange(-32768, 32768, dtype=torch.int32, device=gpu).to(torch.int16)
+    x = raw.view(torch.bfloat16)
+    bits = torch.empty((4, x.numel()), dtype=torch.int32, device=gpu)
+    output = torch.empty((4, x.numel()), dtype=torch.float64, device=gpu)
+    launch(x, bits, output, torch.cuda.current_stream(gpu))
+    for phase in range(4):
+        shifted = raw.roll(-phase * 17321)
+        assert torch.equal(bits[phase], shifted.int() << 16)
+        expected = shifted.view(torch.bfloat16).double()
+        finite = torch.isfinite(expected)
+        # Integer views also distinguish positive and negative zero.
+        assert torch.equal(output[phase, finite].view(torch.int64), expected[finite].view(torch.int64))
+        torch.testing.assert_close(output[phase], expected, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize('rows', (1, 65, 1024))
+@pytest.mark.parametrize('k_base', (0, 8096))
+def test_qwen4_down_midpoint_cancellation(gpu, rows, k_base):
     from pyhip.ops.gr_read import prepare_weights
     from pyhip.ops.gr_read.flydsl import GRReadPrefill
     x = torch.zeros((rows, 8192), dtype=torch.bfloat16, device=gpu)
     wd = torch.zeros((256, 8192), dtype=torch.bfloat16, device=gpu)
     wu = torch.zeros((8192, 256), dtype=torch.bfloat16, device=gpu)
-    x[:, 0], x[:, 32], x[:, 64] = 1., 0.0625, math.ldexp(1., -24)
-    wd[:2, 0], wd[:2, 32] = -18.5, -1.
-    wd[0, 64], wd[1, 64] = -1., 1.
+    # Exercise both the first three K32 tiles and the final three, including
+    # the prefetched pipeline's peeled epilogue and a sub-FP32-ulp term.
+    x[:, k_base], x[:, k_base + 32], x[:, k_base + 64] = 1., 0.0625, math.ldexp(1., -24)
+    wd[:2, k_base], wd[:2, k_base + 32] = -18.5, -1.
+    wd[0, k_base + 64], wd[1, k_base + 64] = -1., 1.
     reader = GRReadPrefill(rows, *prepare_weights(wd, wu))
     reader.run_down(x)
     expected, _ = reference_fp64_prefill(x, wd, wu)
