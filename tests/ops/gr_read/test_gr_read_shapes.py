@@ -227,19 +227,27 @@ def test_qwen4_graph_scratch_guards(gpu, rows, monkeypatch):
         patch.setattr(torch, 'empty', guarded_empty)
         with torch.cuda.graph(graph):
             output = gr_read(x, pd, pu)
-    assert len(allocations) == 2
+    assert len(allocations) == (3 if rows >= 65 else 2)
     p_shape = (decode_split_k(rows, QWEN4) * rows * QWEN4.r,) if rows <= 64 else (rows, QWEN4.r)
     partial = next(t for t, _ in allocations if t.shape == p_shape)
     assert partial.dtype == (torch.float32 if rows <= 64 else torch.bfloat16)
+    if rows >= 65:
+        from pyhip.ops.gr_read.flydsl.down_r256 import correction_workspace_elements
+        queue = next(t for t, _ in allocations if t.dtype == torch.int32)
+        assert queue.shape == (correction_workspace_elements(rows),)
     original = x.clone()
     for live in (rows, 17, 0, rows):
         x.copy_(original).mul_(0.9)
         x[live:].fill_(float('nan'))
         for t, _ in allocations:
-            t.fill_(float('nan'))
+            t.fill_(float('nan') if t.is_floating_point() else 97)
         graph.replay()
-        expected = (decode_reference(x[:live], wd, wu) if rows <= 64
-                    else reference_prefill(x[:live], wd, wu)[1].double())
+        if rows <= 64:
+            expected = decode_reference(x[:live], wd, wu)
+        else:
+            expected_p, expected_y = reference_prefill(x[:live], wd, wu)
+            torch.testing.assert_close(partial[:live], expected_p, rtol=0, atol=0)
+            expected = expected_y.double()
         assert_decode_close(output[:live], expected, 'Qwen4 poisoned scratch replay')
         for _, storage in allocations:
             assert torch.all(storage[:16] == 97) and torch.all(storage[-16:] == 97)

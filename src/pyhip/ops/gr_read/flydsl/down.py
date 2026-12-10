@@ -29,12 +29,9 @@ def make_down(*, n_splits=1, block_m=64, num_waves=4, block_k=64, swizzle_shift=
     """
     if shape == QWEN4:
         if (block_m, n_splits, block_k) == (16, 16, 32) and num_waves in (4, 8):
-            from .down_small_r256 import make_down_small_r256
-            return make_down_small_r256(num_waves)
-        if (block_m, num_waves, n_splits, block_k) != (16, 4, 4, 32):
-            raise ValueError('Qwen4 accurate Down requires M16/BK32 with W4/N4 or W4,W8/N16')
-        from .down_r256 import make_down_r256
-        return make_down_r256()
+            from .down_r256 import make_down_r256
+            return make_down_r256(waves=num_waves)
+        raise ValueError('Qwen4 Down requires M16/N16/BK32 with four or eight K waves')
     if shape != QWEN38:
         raise ValueError('unsupported GR read shape')
     K, R = shape.k, shape.r

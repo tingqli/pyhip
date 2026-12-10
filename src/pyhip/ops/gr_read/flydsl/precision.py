@@ -30,7 +30,7 @@ def bf16_rne_f64(value: fx.Float64):
 
 
 @flyc.jit
-def silu_quarter_bf16(value: fx.BFloat16):
+def _silu_quarter_bf16_wide(value: fx.BFloat16):
     """SiLU after the BF16 Down boundary, rounded once from FP64 to BF16.
 
     The hardware FP32 approximate reciprocal crosses the BF16 midpoint for
@@ -38,3 +38,21 @@ def silu_quarter_bf16(value: fx.BFloat16):
     """
     z = value.to(fx.Float64) * 0.25
     return bf16_rne_f64(z / (1.0 + fx.exp(-z)))
+
+
+@flyc.jit
+def silu_quarter_bf16(value: fx.BFloat16):
+    """BF16-boundary SiLU, checked against FP64 for all 65,536 input encodings.
+
+    FP32 exp/div fixes the approximate-reciprocal midpoint at D=23.75.
+    Scalar FP64 handles tiny inputs and the negative underflow tail, where an
+    FP32 exponent or intermediate may overflow/flush before BF16 rounding.
+    """
+    v = value.to(fx.Float32)
+    result = fx.BFloat16(0.)
+    if (fx.absf(v) > 0.) & ((fx.absf(v) < 1e-30) | (v < -320.)):
+        result = _silu_quarter_bf16_wide(value)
+    else:
+        z = v * .25
+        result = (z / (1. + fx.exp(-z))).to(fx.BFloat16)
+    return result

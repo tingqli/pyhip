@@ -1,23 +1,25 @@
 # GR read：接入、性能与框架预热
 
-公共入口为 `gr_read(x, packed_down, packed_up, output=None)`。两种支持尺寸都按输入实际行数选择 T1–64 decode 或 T65 起的 prefill，内部申请中间工作区并缓存编译产物。输入不额外补行，非空计算保持 Down＋Up 两个 GPU kernel。
+公共入口为 `gr_read(x, packed_down, packed_up, output=None)`。两种尺寸都按输入实际行数选择 T1–64 decode 或 T65 起的 prefill，内部申请工作区并缓存编译产物。Qwen4 prefill 使用 Down、舍入校正、Up 三个 GPU kernel；decode 和 Qwen3.8 保留两个 kernel。输入不额外补行。
 
 | 模型 | C | H | R | K | 每份 packed 权重元素数 |
 |---|---:|---:|---:|---:|---:|
 | Qwen3.8 Flash Next | 4 | 2560 | 320 | 10240 | 3276800 |
 | Qwen4-35B-A3B / FP8 | 4 | 2048 | 256 | 8192 | 2097152 |
 
-两种形状的 HC 输入和权重都是 BF16。`prepare_weights` 根据原始矩阵形状识别，公共 `gr_read` 联合校验输入宽度和 packed 长度，调用方式保持一致。Qwen3.8 保留原调优配置。Qwen4 prefill 当前使用精度基线：Down 为 M16/W4/N4/BK32、FP64 MFMA 累加，直接 RNE 到 BF16，再以 FP64 计算除 4/SiLU 并直接 RNE 为 BF16 P；Up 仍为 M32/H64（N32）。权重 preshuffle 字节布局未变，非空调用仍是两个 kernel。
+两种形状的 HC 输入和权重都是 BF16。`prepare_weights` 根据原始矩阵形状识别，公共 `gr_read` 联合校验输入宽度和 packed 长度，调用方式保持一致。Qwen3.8 保留原 kernel、配置和数值路径。
 
-Qwen4 prefill 以独立 FP64 参考验收，保留 BF16 D/P/Y 边界和未舍入的 Up logits；阈值未放宽。Torch BF16 reference 留作框架差异对照，benchmark 在 Qwen4 路径单独记录它相对 FP64 的超差数。完整 FP64 Down 有明显性能代价，旧功能版的性能数据不适用于这一精度修复版本；后续优化需对照当前 oracle 验收。Qwen4 decode 和 Qwen3.8 kernel 的数值路径保持原样。
+Qwen4 prefill 的生产矩阵计算使用 **BF16 MFMA / FP32 累加**。Down 对 K16 小段执行 BF16 MFMA，并累加为 FP32，采用 TwoSum 补偿合并，并用绝对值点积估计误差。只有误差区间跨过 BF16 舍入节点的结果进入校正队列；校正优先使用补偿 FP32 标量点积，仍不确定或操作数指数超出快速路径证明范围时，才逐点使用标量 FP64。没有 FP64 MFMA。FP32 分片的最终合并、直接 BF16 舍入和区间判断仍使用标量 FP64。
 
-当前 Down 保留每 lane K8 的 16-byte 读取，改用总计 9 KiB、按 wave 分区的 LDS 暂存及 BF16 读取恢复 K4 次序，保持原 packed 布局与 FP64 累加顺序。Profiler 依据、无效尝试、完整验收及公共入口性能持续记录在 [优化记录](optimization_notes.md)；T4096 的同设备 Graph 对照相对向量读取版 `eaa1a19` 进一步提升约 1.54×。
+D 先直接 RNE 为 BF16，再执行 SiLU(D/4) 并舍入为 BF16 P。正常范围使用 FP32 exp/div；很小输入和负值下溢尾部使用标量 FP64。全部 65,536 种 BF16 输入编码继续对照独立 FP64 oracle。Up 仍为 BF16 MFMA / FP32 累加，不在 logits 上增加 BF16 舍入。
 
-Qwen4 prefill 现统一使用高半字 LDS 读取、单块 K32 预取和四步 FP64 转换分组：第一块在循环前加载，下一块通过真实 loop-carried 状态传递，与当前块 MFMA 重叠；末块单独处理，避免读到 K256。转换结果的生存期锚点和编译调度屏障减少过早使用预取数据的情况。仍只发射一个 Down 和一个 Up，M16/W4/N4/BK32、9 KiB LDS、preshuffle 和舍入规则均不变。
+Qwen4 的 P/Y 容差仍为 `rtol=0.015625, atol=2e-5` / `rtol=0.01, atol=0.005`。独立 FP64 oracle、D/P/Y 边界和已知失败案例保留；Torch BF16 reference 用于框架差异对照。权重 N16/K32 preshuffle 和 Up H64 交错布局保持不变。
 
-当前进一步复用 FP64 操作数低字中的零位，使高半字 LDS 读取无需每个 K32 tile 清零目标寄存器。T≤320 保留较早发出下一块 load 的顺序；T≥321 先把当前 packet 写入 LDS，再发出下一次 load，消除 packet 的循环拷贝。选择在 host 入口完成，不增加 GPU kernel。阈值来自本机 gfx942/80 CU 的实测。
+Qwen4 prefill 的 Down 配置为 M16/N16/BK32；当前 80-CU 设备的 T≤128 使用 8 个 K wave，其余使用 4 个。Up 仍为 M32/H64（N32）。每次调用额外申请一个 Int32 校正队列，元素数为 `ceil(T/16) * 16 * 4 * 130`；队列计数在 Down 中覆盖，无需清零 kernel。`run_down()` 的阶段时间包含 Down 和舍入校正两个 kernel，Total 包含三个 kernel。当前是通过精度验证的实现基础，大 prefill 的性能仍需优化，不能沿用上一版 FP64 路径的性能结论。
 
-相对上一轮统一 pipeline，81 对真实权重的同设备公共 Graph A/B：T65/T128 再提升约 1.036×/1.029×，T321/T512 约 1.320×/1.272×，T4096/T16384 约 1.056×/1.042×。测量协议、原始样本及未采用的 scalar offset、双 tile 展开等方案见 [优化记录](optimization_notes.md)。
+历史 FP64 MFMA 路径、高半字 LDS 转换、寄存器/预取优化及本次新路径的实验和负结果保存在 [优化记录](optimization_notes.md)。
+
+
 
 功能验证环境为 ROCm gfx942、MI308X / 80CU。其他 ROCm 架构发出 warning 后继续尝试执行；实际编译、执行或精度错误正常报错。`GRReadPrefill` 与 `GRReadDecode` 保留供分阶段检查及已有调用兼容；业务调用使用统一函数。
 
@@ -47,7 +49,7 @@ assert y is out
 
 函数默认每次申请独立输出，仍持有的旧输出不会被下一次调用覆盖。中间 P 由 PyHIP 管理：decode 为紧凑 FP32 `[S,T,R]`，Qwen4 T1–8 使用 S=8，其余 decode 使用 S=4；prefill 为 BF16 `[T,R]`。准备对象可用 `GRReadDecode.split_k` 查询分片数，不应硬编码内部 P 长度。缓存按 device、shape 和执行配置隔离，只保留编译产物，不持有调用方输入、权重或工作区。并发 stream 可共享只读权重和代码，工作区由 Torch 分配器隔离；调用方遵循正常的 Torch stream 依赖规则。
 
-Qwen4 decode T1–32 的当前策略：T1–8 Down 用 8 个 K 分片、8 waves、BK128；T9–18 保留原 Down 配置；T19–32 Down 使用 BK512。Up 在 T1–32 用 8 waves，并仅在预载权重的小 batch 路径跳过无效物理行的激活计算。T33–64、prefill 与 Qwen3.8 保留原配置，weight preshuffle 不变。针对 PR126 对照报告的 profiler 依据、逐档结果及验证边界见 [优化记录](optimization_notes.md)。
+Qwen4 decode T1–32 的当前策略：T1–8 Down 用 8 个 K 分片、8 waves、BK128；T9–18 保留原 Down 配置；T19–32 Down 使用 BK512。Up 在 T1–64 用 8 waves，并仅在预载权重的小 batch 路径跳过无效物理行的激活计算。T33–64 的 Down 与 Qwen3.8 保留原配置，weight preshuffle 不变。Prefill 使用上文的补偿与舍入校正路径。针对 PR126 对照报告的 profiler 依据、逐档结果及验证边界见 [优化记录](optimization_notes.md)。
 
 Graph capture 前，用同一函数预热需要的 shape/配置和 device；缓存未命中时在 capture 内调用会明确报错。两种 shape 各自预热。Graph replay 复用捕获时的地址，输出随 replay 更新。框架传入 X24、实际只有 17 行有效时，编译/执行仍是 T24，P 始终为 `[4,24,R]`；有效前缀由框架消费。普通 X17 则只编译并执行 T17，不自动编译 1..17。Qwen4 当前所有 prefill T 共用同一配置；decode 仍按需要的实际 T 逐档预热。
 
@@ -209,7 +211,7 @@ Decode 对全部 T1–64 按真实 T 编译和缓存，不采用固定七档表�
 | 257–512 | 32 / 4 / 5 / 512 | 256 / 40 | 6 |
 | 其余 T，或其它 CU 数 | 原 prefill 配置选择 | 原 M256 Up | 3 |
 
-所有非空 decode/prefill 调用都通过一个已编译 host 入口，依次提交 Down、Up 两个 GPU kernel。Host 提交方式不再按 T512 或 CU 数分支；上表中的算法配置选择保持独立。单独的 Down/Up 入口用于分阶段检查和计时，其它 CU 数的配置没有在本机做性能验收。
+所有非空调用都通过一个已编译 host 入口。Qwen4 prefill 依次提交 Down、舍入校正、Up 三个 kernel；decode 与 Qwen3.8 仍为 Down、Up 两个 kernel。Host 提交与算法配置选择相互独立。单独的 Down/Up 入口用于分阶段检查和计时，其它 CU 数的配置没有在本机做性能验收。
 
 测试辅助函数集中在 `pyhip.testing.gr_read`；业务接入使用公共 `gr_read` 函数。
 

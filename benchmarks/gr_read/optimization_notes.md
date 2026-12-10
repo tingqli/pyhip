@@ -425,3 +425,23 @@ Qwen4 T33–64 Up8 已接入公共入口。完整精度脚本 `scripts/test_gr_r
 用户明确要求后续生产矩阵计算以 **BF16 MFMA / FP32 累加**为基础，保留独立 FP64 oracle、原容差、D/P 舍入节点和已知失败案例，并分别分析 Down 累加、D/P 舍入和 SiLU 误差，再验证分段、补偿或不确定舍入校正。此前全部 Qwen4 prefill Down 都使用 FP64 MFMA，从 `d39523b` 开始；这是一项实现选择，不能由 FP64 验收要求推导为必须使用 FP64 MFMA。Qwen3.8 和权重 preshuffle 必须保持原样。
 
 `fp32_boundary_probe.json` 保存了 BF16 MFMA / FP32 partial 后用 FP64 合并仍失败的负例：精确 `-18.5625 ± 2^-24` 在 FP32 partial 内已经变为相同的 `-18.5625`，导致 P 的一个邻值错误并超过原容差。覆盖 K0/32/64、同一 K4 的 K0/1/2，以及末尾 K8096/8128/8160。该结果排除了直接切回普通 FP32 的做法；后续必须验证更准确的累加/校正，不能放宽基准。
+
+## 2026-12-10：BF16 MFMA / FP32 补偿与选择性舍入校正
+
+用户要求先提交中间状态，已保存为 `aacace1`，随后重新实现全部 Qwen4 prefill Down，移除 FP64 MFMA。新矩阵路径为 BF16 MFMA / FP32 K16 分段与 TwoSum 补偿；利用绝对值点积界定误差，只校正不确定的 BF16 D 舍入。校正优先用补偿 FP32 标量点积，仍不确定或指数异常时逐点使用标量 FP64。分片最终合并、直接 RNE 和区间判断仍有标量 FP64，不能将“无 FP64 MFMA”写成“生产完全没有 FP64”。
+
+误差按层拆分：T128/W4、81 对真实主干权重中，长段 FP32 / K16 普通合并 / TwoSum 的 raw-D 最大误差分别为 3.918e-5 / 1.939e-5 / 1.223e-6；D 舍入差异为 837 / 629 / 97，P 差异为 805 / 602 / 93。加入校正后 D/P 差异为 0。该批次未校正的 Y 也没有超差，因此不能只看最终 Y 抽查；保留的中点反例仍会令普通 FP32 失败。
+
+SiLU 穷举 65,536 个 BF16 输入：原 approximate reciprocal 有 21 个有限结果不同；改用 FP32 exp/div 后剩余 17 个负值下溢尾部；正常范围 FP32 exp/div 加范围极端处的标量 FP64 后全部通过，没有硬编码 23.75 的输出。
+
+独立绝对值点积检查抓出了实现错误：FlyDSL 0.5.5 将未显式定宽的整数掩码运算提升为 i32，直接 bitcast BF16 后插入零半字，导致误差界约低估一半。即使 P/Y 抽查通过，也不能接受这一界。修复先转回 Uint16 再 bitcast，并将旧结果隔离到 `before_bound_fix/`。最终 absolute-dot 相对独立 FP64 的最大相对差约 7.23e-7，满足界限。加入队列坐标/绝对值点积、满容量重放、Int32 guard、subnormal 与 FP32 溢出抵消检查。
+
+生产预取保持算术顺序；BF16 P 和原 Up 保留。Qwen4 prefill 现在为 Down、校正、Up 三个 kernel，校正队列由调用独占，每次覆盖计数，不需要清零 launch。公开 API 参数不变，`run_down()` 包含两个 kernel。T1–64 decode、Qwen3.8 kernel/配置、N16/K32 preshuffle 和 Up H64 交错布局不变。
+
+修复后的验收：271 项 pytest 全通过；两种 shape 的默认完整矩阵通过，50,688 次 prepared/public decode Graph replay；两份 Qwen4 checkpoint 的 810 个真实权重组合全部通过，P 与 FP64 oracle 一致。T65–128 的 64 档 × 81 对 × 两组输入，共 10,368 次公共/准备对象检查通过；T512/4096 的额外 324 次也通过。原容差、oracle 与已知失败案例保留。
+
+无 profiler、81 对权重、API 每次分配 P/Y/queue、两轮权重/Graph、每样本三次 replay、两轮各五样本：T65/96/128 为 71.553/100.333/110.723 µs，用户历史报告中的 FP64 版本为 116.406/118.959/121.122 µs。**大 prefill 有明显退化**：T512/4096 当前为 330.704/2333.197 µs，12-08 历史公共记录为 156.222/935.748 µs；历史协议各轮三样本、每次分配 P，不能当作新一轮严格 A/B。此版本是数值正确的 BF16 基础，未完成性能优化。
+
+最终 ATT：主 Down 的 other/barrier/VMEM-wait 约 43%/30%/22%；校正 kernel 的 VMEM-wait 为 89%–91%；Up 仍以访存 stall 为主。`functools.py` 的热点是 debug 聚合，应按具体 ISA 判读。校正单包预取候选只获得小幅局部收益，未纳入本轮已验收版本。ISA 复核两种 Down 配置均无 FP64 MFMA，FP32 round mode=0，TwoSum 无 reassociation，spill/scratch=0。243 次公共 trace 调用均按三个 kernel 的顺序提交；检查必须按 Dispatch_Id 排序，CSV 原始行顺序并非提交顺序。
+
+完整分析：`/app/ai-framework-labs-private/hyperconnection/qwen4/gr_read_bf16_precision_rework.md`。全部实验、负结果、重跑记录、源代码快照和原始样本位于 `bf16_accuracy_20261210/`，最终验收见 `verification.json`，版本/文件身份见 `manifest.json`。只使用 GPU6、7，FlyDSL 保持 0.5.5。

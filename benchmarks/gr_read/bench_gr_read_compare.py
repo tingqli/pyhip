@@ -453,6 +453,8 @@ def benchmark_prefill_batch(rows, args, emit):
             addresses.append({name: tensor_address(tensor, output=name == "Y") for name, tensor in zip(
                 ("X", "W_down", "W_up", "P_stages", "Y"),
                 (input_x, reader.w_down, reader.w_up, partial, output))})
+            if reader.correction_workspace is not None:
+                addresses[-1]['Q_stages'] = tensor_address(reader.correction_workspace)
             calls["down"].append(lambda x=input_x, r=reader: r.run_down(x))
             calls["up"].append(lambda x=input_x, r=reader: r.run_up(x))
             calls["total"].append(lambda x=input_x, r=reader: gr_read(x, r.w_down, r.w_up, output=r.output))
@@ -540,6 +542,11 @@ def benchmark_prefill_batch(rows, args, emit):
                   f"{scope}: {elapsed:.3f} us", flush=True)
         return {"complete": True, "rows": rows, "down_n_splits": dn,
                 "accuracy_reference": "independent_fp64" if shape.h == 2048 else "torch_bf16",
+                "down_accumulation": "bf16_mfma_fp32_compensated" if shape.h == 2048 else "bf16_mfma_fp32",
+                "down_kernel_launches": 2 if shape.h == 2048 else 1,
+                "total_kernel_launches": 3 if shape.h == 2048 else 2,
+                "correction_workspace_elements": (readers[0].correction_workspace.numel()
+                                                  if shape.h == 2048 else 0),
                 "torch_vs_fp64_mismatched_elements": framework_reference_mismatches,
                 "down_block_m": dm, "down_num_waves": dw, "down_block_k": dk,
                 "up_block_m": um, "n_splits": un, "timings": timings,

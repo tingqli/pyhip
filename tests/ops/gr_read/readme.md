@@ -97,7 +97,7 @@ python3 tests/ops/gr_read/test_gr_read.py --phase prefill --rows 128 --check-onl
 - 准备对象 `GRReadDecode`、`GRReadPrefill` 与函数式 `gr_read()` 的数值、shape、空输入和尾行。
 - Decode 紧凑 FP32 P `[S,T,R]`：Qwen4 T1–8 为 S=8，其余为 S=4；Prefill BF16 P `[T,R]`，Qwen3.8 R320 / Qwen4 R256。P/Y 污染、两端 guard、输入/权重不变及改变输入后的 replay。
 - 两种 shape 同进程交替调用、换权重、Graph/cache 隔离、跨设备 prepared/public 入口；CPU 整数索引验证 H64 交错和 preshuffle 逆变换。
-- Qwen4 FP64 Down 的向量读取：用稀疏逻辑权重验证所有 K4/K8 lane group、K 尾部、M 尾行、16-byte 对齐的非零 storage offset，以及输入/packed 权重/partial 两端 guard。
+- Qwen4 Down 的向量读取：用稀疏逻辑权重验证所有 K4/K8 lane group、K 尾部、M 尾行、16-byte 对齐的非零 storage offset，以及输入/packed 权重/partial 两端 guard。
 - 编译缓存复用、输出生命周期、Graph 工作区、stream/device 和接口契约。
 - 固定 Torch/Triton 对照的独立原始权重副本、无框架依赖和 counter replay。
 - Decode capture / Prefill sample 的真实 P 地址、无 tensor 引用残留、纯打印禁用观察器和输出选项传递。
@@ -111,18 +111,8 @@ Qwen4 decode 的分片数由 `decode_split_k()` 统一选择，准备对象记�
 
 Qwen4 prefill 的验收基准是 `reference_fp64_prefill`：原始权重的 FP64 dot → 直接 RNE 为 BF16 D → FP64 SiLU(D/4) → 直接 RNE 为 BF16 P → FP64 Up/sigmoid/branch mean → 直接 RNE 为 BF16 Y。Up logits 不增加 BF16 舍入。Oracle 用二进制幂缩放和 `torch.round` 实现 RNE，与 kernel 的位运算实现独立；避免普通 FP64→BF16 cast 经 FP32 造成两次舍入。
 
-Qwen4 Down kernel 现使用 FP64 MFMA 和 FP64 SiLU，P/Y 仍是 BF16，preshuffle 布局不变。`reference_bf16` 原函数保留用于 Torch 框架差异检查；`reference_prefill` 仅对 Qwen4 选择 FP64 oracle。原 P/Y 容差分别为 `rtol=0.015625, atol=2e-5` 和 `rtol=0.01, atol=0.005`，没有放宽。Decode 的 FP64 数学 reference 和 Qwen3.8 验收路径保持原样。
+Qwen4 Down 现使用 BF16 MFMA / FP32 短段累加与 TwoSum 补偿，并对不确定 BF16 舍入结果进行选择性校正。生产路径不使用 FP64 MFMA；最终合并、舍入区间判断、极端 SiLU 和极少数校正仍可使用标量 FP64。P/Y 仍是 BF16，preshuffle 布局不变。原 P/Y 容差分别为 `rtol=0.015625, atol=2e-5` 和 `rtol=0.01, atol=0.005`，没有放宽。Decode reference 和 Qwen3.8 验收路径保持原样。
 
-Qwen4 prefill Down 统一使用高半字 LDS 读取，将 BF16 的 16 个原始位放到 FP32 高半字，再由硬件精确扩展到 FP64；同时用单块 K32 loop-carried 预取和四步转换分组隐藏等待，末块单独处理。没有改变 FP64 的 K 累加顺序。
+正常范围的 SiLU 使用 FP32 exp/div，全部 65,536 种 BF16 编码继续与独立 FP64 oracle 比较。原直接 RNE、中点抵消、真实 checkpoint 超差点、K 首尾坐标、storage offset、Graph/guard、跨设备/stream 和变化 live-prefix 检查继续保留。旧高半字 LDS 转换 helper 移至 testing 支持模块，穷举回归仍保留，生产矩阵 kernel 不再引用它。
 
-LDS 高半字读取的低 16 位现在由上一轮 FP64 操作数的低字提供，首次初始化为零。有限 FP32 精确扩展到 FP64 后至少有 29 个低尾数位为零，读取指令覆盖高 16 位后，仍得到新 BF16 的精确 FP32 位模式；没有引入额外浮点舍入。回归用全部 65,536 种 BF16 编码、四轮变化输入验证 FP32 位模式、有限值 FP64 位模式、正负零、无穷及 NaN，覆盖跨迭代复用。
-
-T319/320/321 的 Graph/guard/NaN padding 检查覆盖当前 load/store 顺序切换；T1023/1024/1025、双 shape/cache、非零 storage offset 和跨设备/stream 检查继续保留。最初三块和最后三块 K32 的中点抵消检查验证 prologue/epilogue 不漏块、不重复块，并保留 sub-FP32-ulp 项。转换和 kernel 数值门槛均未放宽。
-
-以下是 Qwen3.8 原数值路径及历史验收记录。
-
-Down 保持完整 K 的 FP32 累加 → BF16 舍入 → 转回 FP32 除 4、SiLU → BF16 P。Up 保持原 FP32 logits、四路顺序 FMA 及最终 BF16 舍入。这次调整 tile、调度和准备接口，未删除 SiLU 之前的 BF16 舍入边界。
-
-2026-09-21 的调优及正式目录迁移分别验证了 100 对真实 HC 权重 × 30 档 T（48,64,…,512）× 初始/改变 X，共 6000 例 P/Y 逐位相同。X 仍为随机 BF16，未作端到端模型质量评估。正式入口的 50 项 pytest 全部通过，包含空输入、尾块、配置边界、工作区、stream 和双 GPU。
-
-“逐位相同”指保留同事原 prefill 的结果，不表示解决已有参考误差。之前真实权重 T33/T512 的 400 例检查中，原 prefill 有 16 例 P、1 例 Y 未通过原 BF16 Torch reference 容差；本次没有放宽容差，也没有宣称修复这些舍入边界案例。
+新增校正队列检查覆盖 Int32 guard、未清零重放、最大 64 项的单 wave 队列、满队列→零输入→满队列、BF16 subnormal 与 FP32 溢出抵消。T65–128 的公共入口另用全部 81 对真实权重逐档检查两个输入状态；benchmark 的 Down scope 包含主 Down 与校正两个 kernel。

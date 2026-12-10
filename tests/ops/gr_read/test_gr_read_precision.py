@@ -96,7 +96,7 @@ def test_high_half_lds_all_bf16_encodings(gpu):
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from flydsl.expr import range_constexpr
-    from pyhip.ops.gr_read.flydsl.down_r256 import _load_lds_bf16_as_f32, _wait_lds
+    from pyhip.testing.gr_read_precision_helpers import _load_lds_bf16_as_f32, _wait_lds
 
     @fx.struct
     class Shared:
@@ -226,3 +226,83 @@ def test_checkpoint_rounding_regressions(gpu, rows, prefix, row, col, field):
     # The original failing coordinate also gets an explicit assertion.
     got, expected = (reader.partial, p_ref) if field == 'p' else (actual, y_ref)
     torch.testing.assert_close(got[row-offset, col], expected[row-offset, col], **(DOWN_TOLERANCE if field == 'p' else OUTPUT_TOLERANCE))
+
+
+@pytest.mark.parametrize('rows', (65, 129))
+def test_qwen4_full_correction_queue_replay(gpu, rows):
+    """Fill every queue slot, then replay zero input without clearing scratch."""
+    from pyhip.ops.gr_read import prepare_weights
+    from pyhip.ops.gr_read.flydsl import GRReadPrefill
+    from pyhip.testing.gr_read import capture_decode, guarded
+    x = torch.zeros((rows, 8192), dtype=torch.bfloat16, device=gpu)
+    x[:, 0], x[:, 32] = 1., .0625
+    original = x.clone()
+    wd = torch.zeros((256, 8192), dtype=x.dtype, device=gpu)
+    wd[:, 0], wd[:, 32] = -18.5, -1.
+    wu = torch.zeros((8192, 256), dtype=x.dtype, device=gpu)
+    reader = GRReadPrefill(rows, *prepare_weights(wd, wu))
+    queue, storage = guarded(reader.correction_workspace.shape, torch.int32, gpu)
+    reader.correction_workspace = queue
+    graph = capture_decode([lambda: reader(x)])
+    for nonzero in (True, False, True):
+        x.copy_(original if nonzero else torch.zeros_like(original))
+        queue.fill_(97)
+        reader.partial.fill_(float('nan'))
+        graph.replay()
+        p, y = reference_fp64_prefill(x, wd, wu)
+        torch.testing.assert_close(reader.partial, p, rtol=0, atol=0)
+        torch.testing.assert_close(reader.output, y, **OUTPUT_TOLERANCE)
+        counts = queue.reshape(-1, 130)[:, 0]
+        assert torch.all((counts >= 0) & (counts <= 64))
+        assert counts.max().item() == (64 if nonzero else 0)
+        assert torch.all(storage[:16] == 97) and torch.all(storage[-16:] == 97)
+
+
+@pytest.mark.parametrize('case', ('small_operand', 'bf16_subnormal', 'fp32_overflow_cancel'))
+def test_qwen4_rounding_repair_extreme_exponents(gpu, case):
+    """Exponent guards must cover lost subnormals and intermediate FP32 overflow."""
+    from pyhip.ops.gr_read import prepare_weights
+    from pyhip.ops.gr_read.flydsl import GRReadPrefill
+    x = torch.zeros((65, 8192), dtype=torch.bfloat16, device=gpu)
+    wd = torch.zeros((256, 8192), dtype=x.dtype, device=gpu)
+    wu = torch.zeros((8192, 256), dtype=x.dtype, device=gpu)
+    if case == 'small_operand':
+        x[:, 7], wd[0, 7] = math.ldexp(1., -100), math.ldexp(1., 100)
+    elif case == 'bf16_subnormal':
+        x[:, 7], wd[0, 7] = math.ldexp(1., -133), math.ldexp(1., 127)
+    else:
+        x[:, :2] = math.ldexp(1., 100)
+        wd[0, 0], wd[0, 1] = math.ldexp(1., 100), -math.ldexp(1., 100)
+    reader = GRReadPrefill(65, *prepare_weights(wd, wu))
+    reader(x)
+    expected_p, expected_y = reference_fp64_prefill(x, wd, wu)
+    torch.testing.assert_close(reader.partial, expected_p, rtol=0, atol=0)
+    torch.testing.assert_close(reader.output, expected_y, **OUTPUT_TOLERANCE)
+
+
+@pytest.mark.parametrize('rows', (65, 129))
+def test_qwen4_correction_absolute_dot_bound(gpu, rows):
+    """Queue magnitudes must bound the independent raw-weight absolute dot."""
+    from pyhip.ops.gr_read import prepare_weights
+    from pyhip.ops.gr_read.flydsl import GRReadPrefill
+    from pyhip.testing.gr_read import make_decode_inputs
+    x, wd, wu = make_decode_inputs(rows, 6167, 'qwen4')
+    reader = GRReadPrefill(rows, *prepare_weights(wd, wu))
+    reader.run_down(x)
+    queue = reader.correction_workspace.reshape(-1, 130)
+    counts = queue[:, 0]
+    live = torch.arange(64, device=gpu)[None, :] < counts[:, None]
+    assert live.any()
+    encoded = queue[:, 2::2] & 255
+    buckets = torch.arange(len(queue), device=gpu)[:, None]
+    rr = (buckets // 64) * 16 + encoded // 16
+    cc = (buckets // 4 % 16) * 16 + encoded % 16
+    rr, cc = rr.expand_as(encoded)[live], cc.expand_as(encoded)[live]
+    assert torch.all((rr >= 0) & (rr < rows) & (cc >= 0) & (cc < 256))
+    assert torch.unique(rr * 256 + cc).numel() == int(live.sum())
+    recorded = queue[:, 3::2].contiguous().view(torch.float32)[live].double()
+    expected = (x.double().abs() @ wd.double().abs().T)[rr, cc]
+    waves = reader.down_config[1]
+    n = 8192 // waves + waves + 2
+    gamma = n * 2.**-24 / (1 - n * 2.**-24)
+    torch.testing.assert_close(recorded, expected, rtol=gamma, atol=0)
