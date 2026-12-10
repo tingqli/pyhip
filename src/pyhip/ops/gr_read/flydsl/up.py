@@ -17,7 +17,7 @@ from flydsl.expr import const_expr, range_constexpr, rocdl
 from pyhip.codegen.flydsl.helpers import cvt_f32_to_bf16
 
 from .common import C as HC, H, H as HS, K, R
-from .shapes import QWEN38, QWEN4
+from .shapes import QWEN38, QWEN4, decode_split_k
 from .helpers import (
     _barrier,
     _ds_read,
@@ -427,13 +427,15 @@ def make_decode_up(rows, *, shape=QWEN38):
     if shape not in (QWEN38, QWEN4):
         raise ValueError('unsupported GR read shape')
     HC, HS, K, R = shape.c, shape.h, shape.k, shape.r
-    (bm, un, split, waves) = (16, 128, 4, 4)
+    (bm, un, split, waves) = (16, 128, decode_split_k(rows, shape),
+                              8 if shape == QWEN4 and rows <= 32 else 4)
     bk = 32 if shape == QWEN4 or 9 <= rows <= 16 or 29 <= rows <= 31 else 160
     assert R % bk == 0
-    # P 紧凑存储为 [4,rows,R]，split 间距为 rows*R；无效行的地址指向整个 P 之外。
+    # P 紧凑存储为 [split,rows,R]，split 间距为 rows*R；无效行指向整个 P 之外。
     # 图 T24、live=17 时 rows 仍为24：图内 [17,24) 行照常计算，不读取不存在的
-    # P 行 [24,32)。四份 partial 的有效行读取顺序和 SiLU high/low 保持不变。
+    # P 行 [24,32)。各份 partial 的有效行读取顺序和 SiLU high/low 保持不变。
     preload_weights = rows <= 16
+    skip_inactive_rows = shape == QWEN4 and rows < 16
     (hn, hidden_stride) = (un // HC, R + 4)
     m_tiles = (rows + bm - 1) // bm
     (threads, elem) = (waves * 64, fx.BFloat16)
@@ -491,22 +493,42 @@ def make_decode_up(rows, *, shape=QWEN38):
             fx.rocdl.sched_barrier(0)
         for i in range_constexpr(bm * R // (threads * 4)):
             ix = tid + i * threads
-            acc = fx.Vector.filled(4, 0.0, fx.Float32)
-            offset = (im * bm * (R // 4) + ix).to(fx.Int32)
-            if fx.const_expr(rows % bm != 0):
-                # offset 以4个FP32为单位。无效行映射到P总长度，后续加split偏移
-                # 仍然越界并读零；地址选择不改变EXEC，避免阻断跨组load的重叠。
-                offset = (offset < rows * (R // 4)).select(offset, fx.Int32(rows * R))
-            for s in range_constexpr(split):
-                fx.copy(copy_p, p4[None, offset + s * rows * (R // 4)], fp)
-                acc = acc + fp.load()
-            z = acc * 0.25
-            values = []
-            for j in range_constexpr(4):
-                exponent = fx.Float32(fx.rocdl.exp2(fx.T.f32, fx.arith.unwrap(-z[j] * LOG2E)))
-                inverse = fx.Float32(fx.rocdl.rcp(fx.T.f32, fx.arith.unwrap(1.0 + exponent)))
-                values.append(z[j] * inverse)
-            activated = fx.Vector.from_elements(values, fx.Float32)
+            if fx.const_expr(skip_inactive_rows):
+                activated = fx.Vector.filled(4, 0.0, fx.Float32)
+                if im * bm + ix // (R // 4) < rows:
+                    acc = fx.Vector.filled(4, 0.0, fx.Float32)
+                    offset = (im * bm * (R // 4) + ix).to(fx.Int32)
+                    if fx.const_expr(rows % bm != 0):
+                        # offset 以4个FP32为单位。无效行映射到P总长度，后续加split偏移
+                        # 仍然越界并读零；地址选择不改变EXEC，避免阻断跨组load的重叠。
+                        offset = (offset < rows * (R // 4)).select(offset, fx.Int32(split * rows * R // 4))
+                    for s in range_constexpr(split):
+                        fx.copy(copy_p, p4[None, offset + s * rows * (R // 4)], fp)
+                        acc = acc + fp.load()
+                    z = acc * 0.25
+                    values = []
+                    for j in range_constexpr(4):
+                        exponent = fx.Float32(fx.rocdl.exp2(fx.T.f32, fx.arith.unwrap(-z[j] * LOG2E)))
+                        inverse = fx.Float32(fx.rocdl.rcp(fx.T.f32, fx.arith.unwrap(1.0 + exponent)))
+                        values.append(z[j] * inverse)
+                    activated = fx.Vector.from_elements(values, fx.Float32)
+            else:
+                acc = fx.Vector.filled(4, 0.0, fx.Float32)
+                offset = (im * bm * (R // 4) + ix).to(fx.Int32)
+                if fx.const_expr(rows % bm != 0):
+                    # offset 以4个FP32为单位。无效行映射到P总长度，后续加split偏移
+                    # 仍然越界并读零；地址选择不改变EXEC，避免阻断跨组load的重叠。
+                    offset = (offset < rows * (R // 4)).select(offset, fx.Int32(split * rows * R // 4))
+                for s in range_constexpr(split):
+                    fx.copy(copy_p, p4[None, offset + s * rows * (R // 4)], fp)
+                    acc = acc + fp.load()
+                z = acc * 0.25
+                values = []
+                for j in range_constexpr(4):
+                    exponent = fx.Float32(fx.rocdl.exp2(fx.T.f32, fx.arith.unwrap(-z[j] * LOG2E)))
+                    inverse = fx.Float32(fx.rocdl.rcp(fx.T.f32, fx.arith.unwrap(1.0 + exponent)))
+                    values.append(z[j] * inverse)
+                activated = fx.Vector.from_elements(values, fx.Float32)
             fh.store(activated.to(elem))
             fx.copy(copy_h, fh, h4[None, ix])
             low = activated - activated.to(elem).to(fx.Float32)

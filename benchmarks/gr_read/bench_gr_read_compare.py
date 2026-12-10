@@ -297,13 +297,13 @@ def capture_total_call(case, buffer_index, buffer_count, records):
     torch = case.torch
     if not torch.cuda.is_current_stream_capturing():
         return case.run('total')
-    shape = (4 * case.rows * case.shape.r,)
+    shape = (case.reader.split_k * case.rows * case.shape.r,)
     with observe_partial_allocations(shape, torch.float32, case.x.device) as partials:
         output = case.run('total')
     call_index = len(records)
     records.append({'call_index': call_index, 'pass_index': call_index // buffer_count,
                     'buffer': buffer_index,
-                    'logical_shape': [4, case.rows, case.shape.r],
+                    'logical_shape': [case.reader.split_k, case.rows, case.shape.r],
                     **partial_address_record(partials, shape, torch.float32,
                                              case.x, case.pd, case.pu, case.y)})
     return output
@@ -328,11 +328,11 @@ def decode_stage_check(case):
     torch = case.torch
     rows = case.rows
     x, wd, wu = case.x.double(), case.wd.double(), case.wu.double()
-    partial = case.p.view(4, rows, case.shape.r)
-    split_width = case.shape.k // 4
+    partial = case.p.view(case.reader.split_k, rows, case.shape.r)
+    split_width = case.shape.k // case.reader.split_k
     case.run('down')
     maximum = 0.0
-    for split in range(4):
+    for split in range(case.reader.split_k):
         expected = x[:, split * split_width:(split + 1) * split_width] @ wd[:, split * split_width:(split + 1) * split_width].T
         actual = partial[split, :rows].double()
         torch.testing.assert_close(actual, expected, rtol=2e-5, atol=1e-5)

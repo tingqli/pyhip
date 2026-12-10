@@ -344,7 +344,7 @@ def check_decode_rows(rows, wd, wu, pd, pu, seed):
     K, R, HS = reader.shape.k, reader.shape.r, reader.shape.h
     assert reader.w_down.data_ptr() == pd.data_ptr()
     assert reader.w_up.data_ptr() == pu.data_ptr()
-    assert reader.partial.shape == (4 * rows * R,), "decode P must be compact"
+    assert reader.partial.shape == (reader.split_k * rows * R,), "decode P must be compact"
     (x, sx) = guarded((rows, K), torch.bfloat16, pd.device)
     (reader.partial, sp) = guarded(reader.partial.shape, torch.float32, pd.device)
     (reader.output, sy) = guarded((rows, HS), torch.bfloat16, pd.device)
@@ -378,7 +378,7 @@ def check_decode_rows(rows, wd, wu, pd, pu, seed):
             if live:
                 error = ((actual - expected).abs() / (0.005 + 0.01 * expected.abs())).max().item()
                 maximum = max(maximum, error)
-            partial = reader.partial.view(4, rows, R)
+            partial = reader.partial.view(reader.split_k, rows, R)
             assert torch.isfinite(partial[:, :live]).all(), label + ': live scratch'
             if tail == 'zero':
                 assert torch.count_nonzero(partial[:, live:]) == 0, label + ': zero scratch tail'
@@ -391,7 +391,7 @@ def check_decode_rows(rows, wd, wu, pd, pu, seed):
                 assert torch.all(storage[:16] == 97) and torch.all(storage[-16:] == 97), label + ': guard overwritten'
             count += 1
     return {'rows': rows, 'replays': count, 'public_api_replays': count, 'max_scaled_error': maximum,
-            'partial_shape': [4, rows, R], 'compact_partial_guards_passed': True, 'passed': True}
+            'partial_shape': [reader.split_k, rows, R], 'compact_partial_guards_passed': True, 'passed': True}
 
 
 
@@ -405,7 +405,7 @@ def check_decode_stages(rows, wd, wu, pd, pu, seed, scope="all"):
     reader = GRReadDecode(rows, pd, pu)
     shape = reader.shape
     x = make_decode_inputs(rows, seed, shape)[0]
-    assert reader.partial.shape == (4 * rows * shape.r,), "decode P must be compact"
+    assert reader.partial.shape == (reader.split_k * rows * shape.r,), "decode P must be compact"
     reader.partial, partial_storage = guarded(reader.partial.shape, torch.float32, pd.device)
     stream = torch.cuda.current_stream()
     down = flyc.compile(make_decode_down(rows, shape=shape), x.view(-1), pd, reader.partial, stream)
@@ -415,10 +415,10 @@ def check_decode_stages(rows, wd, wu, pd, pu, seed, scope="all"):
         before = x.clone()
         reader.partial.fill_(float("nan"))
         down(x.view(-1), pd, reader.partial, stream)
-        partial = reader.partial.view(4, rows, shape.r)
+        partial = reader.partial.view(reader.split_k, rows, shape.r)
         if scope in ("down", "all"):
-            for split in range(4):
-                begin, end = split * (shape.k // 4), (split + 1) * (shape.k // 4)
+            for split in range(reader.split_k):
+                begin, end = split * (shape.k // reader.split_k), (split + 1) * (shape.k // reader.split_k)
                 expected = x[:, begin:end].double() @ wd[:, begin:end].double().T
                 torch.testing.assert_close(partial[split, :rows].double(), expected, rtol=2e-5, atol=1e-5)
         assert torch.all(partial_storage[:16] == 97) and torch.all(partial_storage[-16:] == 97), "Down overwrote compact P guard"

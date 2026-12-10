@@ -24,6 +24,11 @@ QWEN4 = GRReadShape(4, 2048, 256)
 SUPPORTED_SHAPES = (QWEN38, QWEN4)
 
 
+def decode_split_k(rows, shape=QWEN38):
+    """Internal compact FP32 workspace split count; weight layout is unchanged."""
+    return 8 if shape == QWEN4 and 1 <= rows <= 8 else 4
+
+
 def shape_from_width(width):
     for shape in SUPPORTED_SHAPES:
         if width == shape.k:

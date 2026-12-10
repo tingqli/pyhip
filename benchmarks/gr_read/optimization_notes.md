@@ -321,3 +321,65 @@ GPU7、81 对真实主干权重、相同 X/W/Y，两侧逐调用申请 P。Graph
 本轮强化全部 BF16 编码检查为四轮变化输入，并增加 T319/320/321 的 Graph/guard 用例；仅预热 T319 后，在同一张 Graph 捕获 T319/320/321、改变输入再 replay，也通过独立 FP64 校验。两条候选另经 300 次 live-prefix/NaN-padding/guard replay 检查。
 
 源码、负结果、边界 A/B、ISA/ATT、完整精度日志和 JSON/XML 保存于 `/app/ai-framework-labs-private/hyperconnection/qwen4/prefill_registers_20261208/`；`manifest.json` 标明冻结基线和当前源码哈希，`verification.json` 汇总验收。
+
+## 2026-12-10：按 PR126 报告优化 Qwen4 decode conc 1–32
+
+用户提供 `/tmp/hc_mix_pr126_comparison_7u_qh01t.json`，PyHIP 基线为 `4e545169`，Triton 为 [apinge/sglang#126](https://github.com/apinge/sglang/pull/126) 的 `f99cce2403b648f12222c44036f0bd1a7d408f6b`。已冻结该 commit 的 `hc_mix_decode.py`，SHA256 与报告中的 `a8d8e7e969d8d7b3fc3b3d7353d614df85954a4cca7cd6b34bc99c25f852d0d0` 一致。
+
+范围是 token 并发 T1–32，不是 tensor-parallel 度；只使用 GPU6、7。按用户要求，没有重跑整套旧 PyHIP/PR126 对照，已有报告保留为基线，本轮测候选策略和更新后的公共入口。因此下表是与给定报告的比较，不是新一轮旧/新交错 A/B。输入仍为 81 对主干真实 HC 权重、seed=7300+T，双方调用各自分配输出/工作区；新 API 使用每图两轮权重、每样本三次 replay、两轮各五个样本。
+
+报告的主要 decode 差距在 T1；T2/4/8 原本接近，T17/32 原 PyHIP 已快于 PR126。T65/96/128 走 PyHIP prefill，而且中间 BF16 舍入合同不同，本轮保持不变。
+
+### rocprof 找到的瓶颈
+
+使用用户的 kernel-trace-analysis skill 原分析器，T1/T16/T32 各取两份 Down/Up ATT，并保留匹配的 kernel trace CSV。
+
+- T1 Down 的 VMEM-wait 占采样 stall 83.5%，T16 为 84.6%。原 grid 只有 64 个 workgroup，设备为 80 CU；这是源码推导的并行规模，不能当作实测 occupancy。
+- T1 Up 的 VMEM-load/VMEM-wait/LDS-wait 为 46.8%/18.0%/16.7%，还承担了完整 M16 tile 的无效物理行处理。
+- T32 Up 的 VMEM-wait 为 68.3%，第一次 GEMM 前的操作数等待占全部 stall 55.85%。Up 的寄存器与约 24.5 KiB LDS 同时限制资源上限。
+
+### 最终配置
+
+| T | Down split / waves / BK | Up | 目的 |
+|---|---|---|---|
+| 1–8 | 8 / 8 / 128 | M16/N128，8 waves，预载 W；跳过无效物理行的激活 | Down grid 64→128 workgroups，缩短每 wave 的 K 路径 |
+| 9–16 | 4 / 4 / 128 | 8 waves，保留 W 预载；有尾行时跳过无效激活 | 避免继续增加 split 带来的 Up 归约成本 |
+| 17–18 | 原 Down 配置 | 8 waves，保留无 EXEC 分支的 masked-P 读取 | 保持权重加载调度空间 |
+| 19–32 | 4 / 4 / 512 | 同上 | 每 wave 一片 K，减少 Down 迭代/等待链 |
+
+T33–64 和 Qwen3.8 保留原配置；prefill kernel 与精度函数未改。Down/Up 仍为两个 kernel，权重继续读取同一份 N16/K32 与 H64 交错 packed 数据。
+
+内部 FP32 P 改为 `[S,T,R]`，只有 Qwen4 T1–8 为 S=8，其余为 S=4。`decode_split_k()` 统一选择分片数，准备对象记录 `split_k`；分配、地址观察器、guard 和 FP64 partial 检查均同步。无效行必须映射到**整个 S 分片缓冲之外**，不能继续硬编码原来的四分片终点。外部 `gr_read`/`prepare_weights` 调用参数不变。
+
+### 没有采用的方案
+
+- SIMT GEMV、协作计算 hidden 的 GEMV、多个 N/wave 组合均验证过。部分 T1 版本有收益，但不覆盖 1–32，也没有胜过最终组合，未修改权重布局去迁就这些方案。
+- 单独增大 Up BK、全部预载 W 或显式 W prefetch 没有形成稳定收益。不能把源码前移 load 直接当成延迟已经隐藏。
+- 更大的 M/N tile、16-wave Up、复用 hidden/logits LDS 也没有稳定胜出，保留为负结果。
+- Split16 在 T1 接近 Split8，但其他小 T 较慢；Split32 增加了 Up partial 归约开销，Total 更差。最终只在 T1–8 使用 Split8。
+- 小 batch 可跳过无效行激活，因为 W 已经提前加载；T17+ 引入同样的 EXEC 分支会限制编译器移动读取，因此保留原 masked-address 路径。
+
+### 新公共入口结果
+
+| T | 报告中旧 PyHIP（µs） | 本轮新 PyHIP（µs） | 报告中 PR126（µs） | 相对旧 PyHIP |
+|---:|---:|---:|---:|---:|
+| 1 | 10.545 | 8.070 | 7.577 | 1.307× |
+| 2 | 10.718 | 8.363 | 10.834 | 1.282× |
+| 4 | 10.831 | 8.668 | 10.947 | 1.249× |
+| 8 | 11.049 | 10.159 | 11.170 | 1.088× |
+| 16 | 11.758 | 11.200 | 11.520 | 1.050× |
+| 17 | 14.340 | 13.749 | 16.568 | 1.043× |
+| 32 | 15.271 | 13.438 | 17.863 | 1.136× |
+
+全部 T1–32 的新耗时和样本均已保存；表中只列原报告有对照的档位。T1 仍比该报告中的 Triton 慢约 6.5%，未宣称全档超过 Triton；其余已有对照的 T≤32 档位更快。原报告没有给出的中间档位，不虚构旧值或加速比。
+
+更新后的 ATT：T1 Down 的 VMEM-wait 为 57.9%，Up 资源估计从 176 VGPR / 2 waves-per-SIMD 上限变为 104 / 4；T32 Up 的 VMEM-wait 从 68.3% 降到 53.8%。T1 Up 的 barrier 占比升到 38.7%，仍值得后续研究。改变了 wave/grid 数量后不能直接比较跨 wave 汇总周期，更不能把这些比例当作延迟降幅。
+
+### 验收和证据
+
+- 完整 GR read pytest：242 项通过；包含 Qwen3.8、Qwen4、prefill、Graph/guard/stream/双卡、真实 checkpoint 抽样和已有 FP64 舍入回归。
+- 更新后的公共 API：32 档 × 81 对真实权重 × 初始/改变 X，共 5184 次最终 Y 对独立 pure-FP64 检查，保持原 `rtol=0.01, atol=0.005`。
+- Qwen4 T1–32 的完整 decode CLI：6528 次 prepared/public Graph replay；Qwen3.8 T1–64：25344 次。各 Down partial 继续以对应 K 段的 FP64 dot 和原更严格阈值验收。
+- 验证 P 的实际分配/导出 metadata：T1/8 为 8 分片，T9/32/33 为 4 分片；测试与 benchmark 没有保留错误的四分片长度假设。
+
+报告、精确版本的 PR126 源码、全部候选与负结果、原/新 ATT 和原始样本保存在 `/app/ai-framework-labs-private/hyperconnection/qwen4/decode_pr126_20261210/`。`public_updated.json` / `.md` 记录全部 32 档，`manifest.json`、`verification.json` 记录身份和验收。当前只优化指定的 decode 范围，不据此声称 prefill 或整模型吞吐改善。

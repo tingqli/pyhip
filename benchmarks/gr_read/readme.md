@@ -45,7 +45,9 @@ assert y is out
 
 每层每个 device 保留一份 packed 权重，所有 T 共用其指针。Down 为 N16/K32 preshuffle；Up 先按 H64 做 `reshape(4,H//64,2,4,2,4,R).permute(1,0,2,4,3,5,6)`，再做同一 N16/K32 preshuffle。这与 decode 的权重布局一致。将来接入 SGLang 时仍在加载阶段做一次，不能放进每次 forward。
 
-函数默认每次申请独立输出，仍持有的旧输出不会被下一次调用覆盖。中间 P 由 PyHIP 管理：decode 为紧凑 FP32 `[4,T,R]`，prefill 为 BF16 `[T,R]`。缓存按 device、shape 和执行配置隔离，只保留编译产物，不持有调用方输入、权重或工作区。并发 stream 可共享只读权重和代码，工作区由 Torch 分配器隔离；调用方遵循正常的 Torch stream 依赖规则。
+函数默认每次申请独立输出，仍持有的旧输出不会被下一次调用覆盖。中间 P 由 PyHIP 管理：decode 为紧凑 FP32 `[S,T,R]`，Qwen4 T1–8 使用 S=8，其余 decode 使用 S=4；prefill 为 BF16 `[T,R]`。准备对象可用 `GRReadDecode.split_k` 查询分片数，不应硬编码内部 P 长度。缓存按 device、shape 和执行配置隔离，只保留编译产物，不持有调用方输入、权重或工作区。并发 stream 可共享只读权重和代码，工作区由 Torch 分配器隔离；调用方遵循正常的 Torch stream 依赖规则。
+
+Qwen4 decode T1–32 的当前策略：T1–8 Down 用 8 个 K 分片、8 waves、BK128；T9–18 保留原 Down 配置；T19–32 Down 使用 BK512。Up 在 T1–32 用 8 waves，并仅在预载权重的小 batch 路径跳过无效物理行的激活计算。T33–64、prefill 与 Qwen3.8 保留原配置，weight preshuffle 不变。针对 PR126 对照报告的 profiler 依据、逐档结果及验证边界见 [优化记录](optimization_notes.md)。
 
 Graph capture 前，用同一函数预热需要的 shape/配置和 device；缓存未命中时在 capture 内调用会明确报错。两种 shape 各自预热。Graph replay 复用捕获时的地址，输出随 replay 更新。框架传入 X24、实际只有 17 行有效时，编译/执行仍是 T24，P 始终为 `[4,24,R]`；有效前缀由框架消费。普通 X17 则只编译并执行 T17，不自动编译 1..17。Qwen4 当前所有 prefill T 共用同一配置；decode 仍按需要的实际 T 逐档预热。
 
@@ -308,7 +310,7 @@ Decode 公式中的 `1000` 是毫秒转微秒，`100` 是独立测试实例数�
 Decode 的 `addresses` JSON 记录同时保留分阶段和 Total Graph 的真实工作区地址：`buffers[i].P_stages` 是 Down/Up 单独测量使用的准备对象 P；`total_calls` 则逐次记录 Total Graph 捕获期间 `gr_read()` 原生申请的内部 P。默认 100 组 buffer、图内两轮，共 200 条 Total 调用记录：
 
 - `call_index` 为图内调用顺序（从 0 开始），`pass_index` 为图内第 0/1 轮，`buffer` 对应 `buffers` 数组下标。
-- `P_total` 包含实际指针、storage base/offset、地址模 256/4096、物理 shape 和 dtype；`logical_shape` 为 decode 的 `[4,T,R]`。
+- `P_total` 包含实际指针、storage base/offset、地址模 256/4096、物理 shape 和 dtype；`logical_shape` 为 decode 的 `[S,T,R]`，S 随当前 decode 配置选择。
 - `relative_bytes` 记录有符号字节差 `P_minus_X`、`P_minus_WD_packed`、`P_minus_WU_packed`、`P_minus_Y`，便于比较实际工作区布局。
 
 每次捕获调用分别记录，允许原生分配器复用地址，不要求 200 个不同指针。仅在启用 `--output` 时，采集在 Total capture 的该次调用内观察原生分配，只保存数值，不保存 tensor/storage 引用，不改变 P 分配或增加 GPU 操作；预热与计时 replay 不采集。Replay 使用捕获时的地址。纯打印模式直接捕获原调用，不启用地址观察器。旧 JSON 未记录的 Total P 地址无法通过 `P_stages` 推导，不事后补写历史记录。

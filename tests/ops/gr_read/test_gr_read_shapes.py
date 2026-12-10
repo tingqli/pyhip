@@ -12,7 +12,7 @@ import torch
 from pyhip.ops.gr_read import gr_read, prepare_weights
 from pyhip.ops.gr_read.flydsl import GRReadDecode, GRReadPrefill, host
 from pyhip.ops.gr_read.flydsl.common import preshuffle_weight
-from pyhip.ops.gr_read.flydsl.shapes import QWEN38, QWEN4, shape_from_weights
+from pyhip.ops.gr_read.flydsl.shapes import QWEN38, QWEN4, decode_split_k, shape_from_weights
 from pyhip.testing.gr_read import (
     assert_decode_close, capture_decode, check_batch, check_decode_stages,
     decode_reference, guarded, make_decode_inputs, reference_prefill, round_fp64_to_bf16,
@@ -107,7 +107,7 @@ def test_qwen4_vector_load_coordinates(gpu, rows, offset):
         assert torch.all(storage[offset+tensor.numel():] == 97)
 
 
-@pytest.mark.parametrize('rows', (1, 17, 19, 33, 64))
+@pytest.mark.parametrize('rows', (1, 2, 8, 9, 16, 17, 19, 32, 33, 64))
 def test_qwen4_decode_partials(gpu, rows):
     _, wd, wu = make_decode_inputs(rows, 4401, QWEN4)
     assert check_decode_stages(rows, wd, wu, *prepare_weights(wd, wu), seed=77)['passed']
@@ -180,7 +180,7 @@ def test_unwarmed_shape_cannot_capture(gpu, monkeypatch):
         gr_read(x, pd, pu)
 
 
-@pytest.mark.parametrize('rows', (24, 65, 319, 320, 321, 513, 1023, 1024, 1025))
+@pytest.mark.parametrize('rows', (1, 8, 9, 16, 24, 32, 33, 65, 319, 320, 321, 513, 1023, 1024, 1025))
 def test_qwen4_graph_scratch_guards(gpu, rows, monkeypatch):
     x, wd, wu = make_decode_inputs(rows, 4950, QWEN4)
     pd, pu = prepare_weights(wd, wu)
@@ -201,7 +201,7 @@ def test_qwen4_graph_scratch_guards(gpu, rows, monkeypatch):
         with torch.cuda.graph(graph):
             output = gr_read(x, pd, pu)
     assert len(allocations) == 2
-    p_shape = (4 * rows * QWEN4.r,) if rows <= 64 else (rows, QWEN4.r)
+    p_shape = (decode_split_k(rows, QWEN4) * rows * QWEN4.r,) if rows <= 64 else (rows, QWEN4.r)
     partial = next(t for t, _ in allocations if t.shape == p_shape)
     assert partial.dtype == (torch.float32 if rows <= 64 else torch.bfloat16)
     original = x.clone()
@@ -218,7 +218,7 @@ def test_qwen4_graph_scratch_guards(gpu, rows, monkeypatch):
             assert torch.all(storage[:16] == 97) and torch.all(storage[-16:] == 97)
 
 
-@pytest.mark.parametrize('rows', (24, 65, 1024))
+@pytest.mark.parametrize('rows', (8, 9, 24, 65, 1024))
 def test_qwen4_prepared_streams_devices(gpu, rows):
     x, wd, wu = make_decode_inputs(rows, 5000, QWEN4)
     pd, pu = prepare_weights(wd, wu)

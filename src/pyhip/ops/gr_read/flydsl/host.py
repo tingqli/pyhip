@@ -9,7 +9,7 @@ import flydsl.expr as fx
 import torch
 
 from .common import select_prefill_config, validate_rows
-from .shapes import QWEN38, shape_from_width, shape_from_weights
+from .shapes import QWEN38, decode_split_k, shape_from_width, shape_from_weights
 from .down import make_down, make_decode_down
 from .up import make_up, make_decode_up
 
@@ -159,7 +159,7 @@ def _decode_pair_launcher(rows, shape=QWEN38, device_index=0):
 
 
 class GRReadDecode:
-    """Prepared T1..64 decode with compact FP32 P[4,T,R]; weights are shared with prefill."""
+    """Prepared T1..64 decode with compact FP32 P[split,T,R]; weights are shared with prefill."""
 
     def __init__(self, rows, packed_down, packed_up):
         if not isinstance(rows, int) or isinstance(rows, bool) or not 1 <= rows <= DECODE_MAX_ROWS:
@@ -181,7 +181,8 @@ class GRReadDecode:
                           RuntimeWarning, stacklevel=2)
         self.w_down, self.w_up = packed_down, packed_up
         # rows 是输入 tensor / 捕获图的固定行数，不是 replay 时变化的 live token 数。
-        self.partial = torch.empty(4 * rows * R, dtype=torch.float32, device=self.device)
+        self.split_k = decode_split_k(rows, shape)
+        self.partial = torch.empty(self.split_k * rows * R, dtype=torch.float32, device=self.device)
         self.output = torch.empty((rows, shape.h), dtype=torch.bfloat16, device=self.device)
         with torch.cuda.device(self.device):
             # flyc.compile executes once: all example buffers must be valid.
@@ -291,7 +292,7 @@ def gr_read(x, packed_down, packed_up, *, output=None):
 
     if output is None:
         output = torch.empty((rows, H), dtype=x.dtype, device=device)
-    partial = torch.empty((4 * rows * R,) if rows <= DECODE_MAX_ROWS else (rows, R),
+    partial = torch.empty((decode_split_k(rows, shape) * rows * R,) if rows <= DECODE_MAX_ROWS else (rows, R),
                           dtype=torch.float32 if rows <= DECODE_MAX_ROWS else torch.bfloat16, device=device)
     stream = torch.cuda.current_stream(device)
     if dispatch is None:

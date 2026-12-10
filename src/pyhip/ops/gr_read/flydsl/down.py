@@ -8,7 +8,7 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr, rocdl
 
 from .common import K, R
-from .shapes import QWEN38, QWEN4
+from .shapes import QWEN38, QWEN4, decode_split_k
 from .helpers import _sigmoid_down as _sigmoid, _weight_view
 
 BM, BK = 64, 64
@@ -227,20 +227,24 @@ def decode_down_tile(rows):
     return 16, (32 if rows <= 32 else 64), 2
 
 
-# Decode T1..64: global split-K=4, compact FP32 P[4,rows,R]. The row-dependent tile is the
+# Decode T1..64: compact FP32 P[split,rows,R]. The row-dependent tile is the
 # default, so the public API, the isolated stage checks and the benchmarks build the same kernel.
 @cache
-def make_decode_down(rows, bm=None, dn=None, waves=4, bk=128, prefetch_unroll=None, *, shape=QWEN38):
+def make_decode_down(rows, bm=None, dn=None, waves=None, bk=None, prefetch_unroll=None, *, shape=QWEN38):
     if shape not in (QWEN38, QWEN4):
         raise ValueError('unsupported GR read shape')
     K, R = shape.k, shape.r
+    # More independent workgroups and shorter per-wave K spans hide latency
+    # for Qwen4 T1..8. Larger decode tiles retain the established split count.
+    waves = (8 if shape == QWEN4 and rows <= 8 else 4) if waves is None else waves
+    bk = (512 if shape == QWEN4 and 19 <= rows <= 32 else 128) if bk is None else bk
     tile_bm, tile_dn, tile_unroll = decode_down_tile(rows)
     if shape == QWEN4:
         tile_unroll = 1
     bm = tile_bm if bm is None else bm
     dn = tile_dn if dn is None else dn
     prefetch_unroll = tile_unroll if prefetch_unroll is None else prefetch_unroll
-    split = 4
+    split = decode_split_k(rows, shape)
     assert dn % 16 == 0 and R % dn == 0 and bm % 16 == 0 and bm * dn * waves * 4 <= 65536
     assert waves > 0 and bk > 0 and K % (waves * bk * split) == 0
     assert prefetch_unroll in (1, 2)

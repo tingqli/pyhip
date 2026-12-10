@@ -95,7 +95,7 @@ python3 tests/ops/gr_read/test_gr_read.py --phase prefill --rows 128 --check-onl
 ## 覆盖范围
 
 - 准备对象 `GRReadDecode`、`GRReadPrefill` 与函数式 `gr_read()` 的数值、shape、空输入和尾行。
-- Decode 紧凑 FP32 P `[4,T,R]`；Prefill BF16 P `[T,R]`，Qwen3.8 R320 / Qwen4 R256。P/Y 污染、两端 guard、输入/权重不变及改变输入后的 replay。
+- Decode 紧凑 FP32 P `[S,T,R]`：Qwen4 T1–8 为 S=8，其余为 S=4；Prefill BF16 P `[T,R]`，Qwen3.8 R320 / Qwen4 R256。P/Y 污染、两端 guard、输入/权重不变及改变输入后的 replay。
 - 两种 shape 同进程交替调用、换权重、Graph/cache 隔离、跨设备 prepared/public 入口；CPU 整数索引验证 H64 交错和 preshuffle 逆变换。
 - Qwen4 FP64 Down 的向量读取：用稀疏逻辑权重验证所有 K4/K8 lane group、K 尾部、M 尾行、16-byte 对齐的非零 storage offset，以及输入/packed 权重/partial 两端 guard。
 - 编译缓存复用、输出生命周期、Graph 工作区、stream/device 和接口契约。
@@ -104,6 +104,8 @@ python3 tests/ops/gr_read/test_gr_read.py --phase prefill --rows 128 --check-onl
 - Markdown 表格、对照关闭时的报告内容，以及已有文件/路径冲突的拒绝。
 
 当前 GPU 正确性基线是 MI308X / gfx942 / 80CU。其他 ROCm 架构发出 warning 后继续执行，实际编译或精度错误正常失败；不能将本机通过推断为其他机器也通过。pytest 不要求空闲 GPU，不运行性能入口的硬件检查。新增 kernel 时可在此目录添加对应回归，现有测试保持原精度阈值。
+
+Qwen4 decode 的分片数由 `decode_split_k()` 统一选择，准备对象记录 `split_k`，公开调用和阶段测试据此分配/观察 P。每个 Down partial 仍独立对照对应 K 段的 FP64 dot（原 `rtol=2e-5, atol=1e-5`）；Up 对照实际 P 的 FP64 SiLU/Up，最终 Y 保持原 `rtol=0.01, atol=0.005`。8/9、16/17、32/33 边界额外覆盖 Graph、guard 和跨设备。这里的 T 是捕获时的物理行数，变化的 live-prefix 不改变 split stride。
 
 ## 数值与历史验收说明
 
