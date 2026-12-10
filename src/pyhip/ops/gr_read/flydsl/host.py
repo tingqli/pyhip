@@ -244,7 +244,9 @@ def gr_read(x, packed_down, packed_up, *, output=None):
     (Qwen4) on a ROCm device; weights come from
     prepare_weights(). T1..64 uses exact-row decode. Prefill starts at T65, with
     actual-row configuration selection and runtime rows. Configurations share
-    compiled code across T. No input rows are padded or copied.
+    compiled code across T. Qwen4 T65..128 on 80-CU devices uses a small-batch
+    FP64 Down, retaining prefill's BF16 D/P boundaries (including target verify).
+    No input rows are padded or copied.
     Every nonempty call uses one compiled host entry to launch Down then Up.
     The result is [T,2560] or [T,2048], respectively; if output is supplied, it is written and returned.
 

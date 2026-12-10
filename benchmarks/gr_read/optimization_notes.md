@@ -383,3 +383,45 @@ T33–64 和 Qwen3.8 保留原配置；prefill kernel 与精度函数未改。Do
 - 验证 P 的实际分配/导出 metadata：T1/8 为 8 分片，T9/32/33 为 4 分片；测试与 benchmark 没有保留错误的四分片长度假设。
 
 报告、精确版本的 PR126 源码、全部候选与负结果、原/新 ATT 和原始样本保存在 `/app/ai-framework-labs-private/hyperconnection/qwen4/decode_pr126_20261210/`。`public_updated.json` / `.md` 记录全部 32 档，`manifest.json`、`verification.json` 记录身份和验收。当前只优化指定的 decode 范围，不据此声称 prefill 或整模型吞吐改善。
+
+## 2026-12-10：评估 T33–64、T64→65 和 MTP verify
+
+本轮基线 `e0b2f9f`，只使用 GPU6、7、当前 FlyDSL 0.5.5。评估脚本没有修改生产 kernel、preshuffle、公共阈值或数值基准。旧 PyHIP/PR126 性能继续复用用户给定报告，没有重跑旧比较。完整分析及命令在 `/app/ai-framework-labs-private/hyperconnection/qwen4/gr_read_decode_boundary_assessment.md`，原始结果在同目录的 `decode_boundary_20261210/`。
+
+### 小 batch 配置不能机械推广
+
+将 Qwen4 Up 的 8 waves 延伸到 T33–64，保持 Down M16/N64、4 waves、BK128、split4，是本轮最佳候选。T33/48/64 分别为 18.861/19.441/20.585 µs，用户报告中的相同生产实现为 19.573/20.125/21.928 µs，约减少 3.6%/3.4%/6.1%。这是新候选与历史结果的比较，不是同轮旧/新交错 A/B。
+
+把 T19–32 的 Down N32/BK512 一起推广则退化：T64 为 22.866 µs；N64/BK512 也以 21.069 µs 落后于保留 BK128。T64 Up8 的独立 Down/Up 为 8.88/12.34 µs；N32/BK512 的 Down 增至 11.20 µs。后续应针对 T33/48/64 分析 Up 和 grid/split-K，不把此前 T32 ATT 的占比当作新尺寸的测量。本轮没有采集新 ATT。
+
+### 64 是 host 限制，扩展快但有数值前提
+
+私有脚本直接组合 decode factories，可以运行 T65–128。Up8 候选的 T65/68/80/96/128 为 21.047/21.156/21.383/29.206/33.987 µs；原报告 prefill 的 T65/96/128 为 116.406/118.959/121.122 µs。性能空间明显，但 T128 仍比 PR126 历史结果 31.276 µs 慢约 8.7%。未据此改 `DECODE_MAX_ROWS`。
+
+81 对真实主干权重，Graph 每图两轮权重、每样本三次 replay、两个反转顺序的 round × 五个样本。所有候选共 5184 次 pair/input 的 pure-FP64 decode 检查通过；Up8 候选本身为九档 × 81 对 × 两个输入状态，共 1458 次。
+
+同一候选对现有 BF16 D/P/Y 边界的独立 FP64 prefill oracle **未通过**：T65/96/128 初始输入各有 3/12/13 个超差元素，改变 X 后各有 7/8/12 个。两套 oracle 自身也会超差，说明这里同时存在数值约定切换。仍使用原 `rtol=0.01, atol=0.005`；少数超差不能视为通过，也不能靠补一个 BF16 cast 就认定已有 Down 中点/抵消回归被满足。
+
+### Verify 的物理行数和路由建议
+
+核对 PR126 精确 commit 的启动脚本：默认 MTP 3 steps、topk1、draft tokens=4、最多 32 requests。固定 stride verify 的行数是 `padded_batch_size × 4`，所以并发 16/17/24/32 在无额外 padding 时对应 T64/68/96/128。MTP 层数不是 verify token 数。其 Graph verify 不启用 sequence-parallel 行拆分；eager 的一般配置应另看实际输入张量。
+
+当前 HC/PyHIP 路由没有 phase 参数，仅按物理 T 选择 decode/prefill。GR read 逐行独立，verify 在算法结构上适合小 batch decode 风格实现；但这不意味着可以隐式更改其数值约定。建议先接入 T33–64 Up8 并完整回归，再开发保留既有独立 FP64/BF16 边界约定的 T65–128 verify 快路径。将来若显式选择 pure-FP64 decode 约定，应将其作为单独的数值策略、缓存身份和整模型验收事项，不通过阈值调整暗中完成。
+
+### Graph 测量的生命周期经验
+
+首轮私有脚本同时保留多个候选的 Graph，却释放了早先候选的 FlyDSL compiled artifact，导致 HIP module 生命周期短于 Graph，重放时 fault。修正后显式保留所有 compiled artifact 与 stage buffers 直至 replay 完成并同步。三对 smoke 和全部 81 对正式评估均成功；失败尝试没有 timing report，不计入结果。原始日志、成功报告、冻结源码和哈希均已保存。
+
+## 2026-12-10：Up8 验收、FP64 小 batch 中间状态与后续约束
+
+本节对应用户要求先保存的中间状态，随后按 BF16 MFMA / FP32 累加方案重新开发；**FP64 MFMA 小 batch 版本不是最终生产方案**。证据目录为 `/app/ai-framework-labs-private/hyperconnection/qwen4/verify_fastpath_20261210/`。
+
+Qwen4 T33–64 Up8 已接入公共入口。完整精度脚本 `scripts/test_gr_read_accuracy.sh --gpus 6,7` 通过：247 项 pytest、Qwen3.8/Qwen4 全部 decode/prefill 矩阵、合计 50,688 次 prepared/public Graph replay，以及两份 Qwen4 checkpoint 的 810 个真实权重组合；P 全部逐位等于独立 FP64 oracle。公共 API 的 T33–64 全 32 档、81 对权重、两个输入状态共 5184 次检查也通过；T33/48/64 分别为 18.821/19.391/20.616 µs。原始数据在 `up8_accuracy/` 和 `up8_public.json`。
+
+中间候选将 T65–128 的 Down 改为 workgroup 内的 FP64 K 分段归约，仍输出 BF16 P，配合原 prefill Up；N16 tile，T65–80 为 8 waves，其余为 4 waves。全部 81 对权重的六档私有实验通过，P 位级一致；公共入口只完成了 T65–68，用户要求暂停后停止了剩余验收，`verify_public.json` 保留 `complete=false`。新增分片边界、中点、Graph/guard 定向回归为 49 passed。**未完成该候选的最终完整验收**，不将 Up8 的完整验收混作这份新 Down 的验收。
+
+按 kernel-trace-analysis 原分析器检查全部 81 对权重循环中的两个 dispatch：正式 T64 decode 的 Down VMEM-load/wait 合计约 80%，Up 为 57%–59%，支持访存主导的判断。PMC 的 L2 hit 为 Down 16.9%、Up 49.6%，32B partial 接近 0%。FP64 T65 候选的 Down 则有约 20% MFMA、13% VMEM wait，以及明显的 FP64 转换、LDS 和同步成本。占比是采样 stall 分类，不是延迟分解，也不足以断言 HBM 带宽饱和。原始 ATT/PMC、YAML、分析器报告保存在上述目录；rocprof 用 ROCR_VISIBLE_DEVICES=7 限定单卡，性能数字来自无 profiler Graph。
+
+用户明确要求后续生产矩阵计算以 **BF16 MFMA / FP32 累加**为基础，保留独立 FP64 oracle、原容差、D/P 舍入节点和已知失败案例，并分别分析 Down 累加、D/P 舍入和 SiLU 误差，再验证分段、补偿或不确定舍入校正。此前全部 Qwen4 prefill Down 都使用 FP64 MFMA，从 `d39523b` 开始；这是一项实现选择，不能由 FP64 验收要求推导为必须使用 FP64 MFMA。Qwen3.8 和权重 preshuffle 必须保持原样。
+
+`fp32_boundary_probe.json` 保存了 BF16 MFMA / FP32 partial 后用 FP64 合并仍失败的负例：精确 `-18.5625 ± 2^-24` 在 FP32 partial 内已经变为相同的 `-18.5625`，导致 P 的一个邻值错误并超过原容差。覆盖 K0/32/64、同一 K4 的 K0/1/2，以及末尾 K8096/8128/8160。该结果排除了直接切回普通 FP32 的做法；后续必须验证更准确的累加/校正，不能放宽基准。

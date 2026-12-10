@@ -428,7 +428,7 @@ def make_decode_up(rows, *, shape=QWEN38):
         raise ValueError('unsupported GR read shape')
     HC, HS, K, R = shape.c, shape.h, shape.k, shape.r
     (bm, un, split, waves) = (16, 128, decode_split_k(rows, shape),
-                              8 if shape == QWEN4 and rows <= 32 else 4)
+                              8 if shape == QWEN4 and rows <= 64 else 4)
     bk = 32 if shape == QWEN4 or 9 <= rows <= 16 or 29 <= rows <= 31 else 160
     assert R % bk == 0
     # P 紧凑存储为 [split,rows,R]，split 间距为 rows*R；无效行指向整个 P 之外。

@@ -169,6 +169,29 @@ def test_qwen4_down_midpoint_cancellation(gpu, rows, k_base):
     assert expected[0, 0] != expected[0, 1], 'the sub-FP32-ulp term selects opposite BF16 neighbors'
 
 
+@pytest.mark.parametrize('rows', (65, 80, 81, 128))
+def test_qwen4_small_down_split_boundaries(gpu, rows):
+    """Tiny terms within a K4 and across every K1024/K2048 split must survive."""
+    from pyhip.ops.gr_read import prepare_weights
+    from pyhip.ops.gr_read.flydsl import GRReadPrefill
+    triples = [(0, 1, 2), (8096, 8128, 8160)]
+    triples += [(k - 32, k, k + 32) for k in range(1024, 8192, 1024)]
+    # Keep probes in separate rows so each dot has exactly these three terms.
+    x = torch.zeros((rows, 8192), dtype=torch.bfloat16, device=gpu)
+    wd = torch.zeros((256, 8192), dtype=torch.bfloat16, device=gpu)
+    wu = torch.zeros((8192, 256), dtype=torch.bfloat16, device=gpu)
+    for i, (a, b, c) in enumerate(triples):
+        x[i, a], x[i, b], x[i, c] = 1., .0625, math.ldexp(1., -24)
+        wd[i * 2:i * 2 + 2, a], wd[i * 2:i * 2 + 2, b] = -18.5, -1.
+        wd[i * 2, c], wd[i * 2 + 1, c] = -1., 1.
+    reader = GRReadPrefill(rows, *prepare_weights(wd, wu))
+    reader.run_down(x)
+    expected, _ = reference_fp64_prefill(x, wd, wu)
+    torch.testing.assert_close(reader.partial, expected, rtol=0, atol=0)
+    for i in range(len(triples)):
+        assert expected[i, i * 2] != expected[i, i * 2 + 1]
+
+
 @pytest.mark.parametrize('rows,prefix,row,col,field', (
     (128, 'layers.31.mlp_hyper_connection', 70, 61, 'p'),
     (16384, 'layers.0.mlp_hyper_connection', 4786, 9, 'y'),

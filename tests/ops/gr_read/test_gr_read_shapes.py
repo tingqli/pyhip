@@ -71,7 +71,7 @@ def test_qwen4_prefill_rows(gpu, rows):
     check_batch(rows, argparse.Namespace(seed=131, shape='qwen4', scope='all'))
 
 
-@pytest.mark.parametrize('rows', (1, 15, 17, 65, 1025))
+@pytest.mark.parametrize('rows', (1, 15, 17, 65, 81, 128, 1025))
 @pytest.mark.parametrize('offset', (0, 8))
 def test_qwen4_vector_load_coordinates(gpu, rows, offset):
     """Sparse logical weights probe every K4/K8 lane group and non-base pointers."""
@@ -107,7 +107,7 @@ def test_qwen4_vector_load_coordinates(gpu, rows, offset):
         assert torch.all(storage[offset+tensor.numel():] == 97)
 
 
-@pytest.mark.parametrize('rows', (1, 2, 8, 9, 16, 17, 19, 32, 33, 64))
+@pytest.mark.parametrize('rows', (1, 2, 8, 9, 16, 17, 19, 32, 33, 48, 63, 64))
 def test_qwen4_decode_partials(gpu, rows):
     _, wd, wu = make_decode_inputs(rows, 4401, QWEN4)
     assert check_decode_stages(rows, wd, wu, *prepare_weights(wd, wu), seed=77)['passed']
@@ -180,7 +180,34 @@ def test_unwarmed_shape_cannot_capture(gpu, monkeypatch):
         gr_read(x, pd, pu)
 
 
-@pytest.mark.parametrize('rows', (1, 8, 9, 16, 24, 32, 33, 65, 319, 320, 321, 513, 1023, 1024, 1025))
+@pytest.mark.parametrize('sizes', ((65, 68, 79, 80), (81, 96, 127, 128)))
+def test_qwen4_small_prefill_runtime_rows(gpu, monkeypatch, sizes):
+    """Warm one size; other physical rows in the same config capture without JIT."""
+    monkeypatch.setattr(host, '_compiled_calls', {})
+    x, wd, wu = make_decode_inputs(max(sizes), 4902, QWEN4)
+    pd, pu = prepare_weights(wd, wu)
+    gr_read(x[:sizes[0]], pd, pu)
+
+    def unexpected_compile(*args, **kwargs):
+        pytest.fail('small Qwen4 prefill must share code across runtime rows')
+
+    monkeypatch.setattr(host, '_compile_call', unexpected_compile)
+    graphs, outputs = [], []
+    for rows in sizes:
+        y = torch.empty((rows, QWEN4.h), dtype=x.dtype, device=gpu)
+        graphs.append(capture_decode([lambda rows=rows, y=y: gr_read(x[:rows], pd, pu, output=y)]))
+        outputs.append(y)
+    for _ in range(2):
+        x.mul_(.9).add_(.015625)
+        for rows, graph, y in zip(sizes, graphs, outputs):
+            y.fill_(float('nan'))
+            graph.replay()
+            expected = reference_prefill(x[:rows], wd, wu)[1]
+            assert_decode_close(y, expected.double(), 'small prefill runtime Graph')
+    assert len(host._compiled_calls) == 1
+
+
+@pytest.mark.parametrize('rows', (1, 8, 9, 16, 24, 32, 33, 48, 63, 64, 65, 80, 81, 127, 128, 129, 319, 320, 321, 513, 1023, 1024, 1025))
 def test_qwen4_graph_scratch_guards(gpu, rows, monkeypatch):
     x, wd, wu = make_decode_inputs(rows, 4950, QWEN4)
     pd, pu = prepare_weights(wd, wu)
@@ -218,7 +245,7 @@ def test_qwen4_graph_scratch_guards(gpu, rows, monkeypatch):
             assert torch.all(storage[:16] == 97) and torch.all(storage[-16:] == 97)
 
 
-@pytest.mark.parametrize('rows', (8, 9, 24, 65, 1024))
+@pytest.mark.parametrize('rows', (8, 9, 24, 65, 81, 128, 1024))
 def test_qwen4_prepared_streams_devices(gpu, rows):
     x, wd, wu = make_decode_inputs(rows, 5000, QWEN4)
     pd, pu = prepare_weights(wd, wu)

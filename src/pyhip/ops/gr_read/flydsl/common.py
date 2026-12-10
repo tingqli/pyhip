@@ -85,6 +85,11 @@ def select_prefill_config(rows, compute_units, shape=QWEN38):
     if shape == QWEN4:
         # FP64 Down preserves the BF16 boundary at exact midpoints. The packed
         # layout is unchanged; Qwen3.8 keeps its calibrated FP32 configurations.
+        if compute_units == 80 and 65 <= rows <= 128:
+            # Small prefill / target verify: N16 CTAs with wave-local K splits.
+            # At T81 the grid exceeds 80 CTAs; four waves measured faster there.
+            # Both configurations retain the same BF16 D/P boundaries.
+            return 16, (8 if rows <= 80 else 4), 16, 32, 32, 32, 3
         return 16, 4, 4, 32, 32, 32, 3
     if shape != QWEN38:
         raise ValueError('unsupported GR read shape')
