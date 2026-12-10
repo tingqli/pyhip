@@ -30,13 +30,131 @@ def test_full_performance_plan(bench):
     assert [run.shape for run in runs] == ['qwen38', 'qwen4']
     for run in runs:
         assert run.phase == 'all'
-        assert run.decode_rows == list(range(1, 65))
+        assert run.decode_rows == list(range(1, 129))
         assert run.prefill_rows == [65, 96, 128, 256, 512, 1024, 2048, 4096, 8192,
                                    10240, 12288, 16384, 20480, 24576, 28672, 30720,
                                    32768, 36864, 49152, 61440, 65536]
         assert (run.decode_weights, run.decode_rounds, run.decode_samples) == (100, 3, 7)
         assert (run.prefill_buffers, run.prefill_warmup, run.prefill_iters) == (10, 2, 10)
         assert not run.no_baselines
+
+
+def test_graph_range_does_not_change_production_decode_cutoff(bench):
+    from pyhip.testing.gr_read import DECODE_MAX_ROWS
+    assert DECODE_MAX_ROWS == 64
+    run = bench.parse_args(['--phase', 'decode', '--rows', '64', '65', '128'])
+    assert run.decode_rows == [64, 65, 128]
+    with pytest.raises(SystemExit):
+        bench.parse_args(['--phase', 'decode', '--rows', '129'])
+    assert bench.parse_args(['--phase', 'prefill', '--rows', '65', '128']).prefill_rows == [65, 128]
+
+
+@pytest.mark.parametrize('width,rank', ((10240, 320), (8192, 256)))
+def test_prefill_acceptance_keeps_original_reference(monkeypatch, width, rank):
+    from types import SimpleNamespace
+    from pyhip.testing import gr_read as checks
+    inputs = (SimpleNamespace(shape=(65, width)), SimpleNamespace(shape=(rank, width)), object())
+    expected = object()
+
+    def original_reference(*args):
+        assert args == inputs
+        return expected
+
+    monkeypatch.setattr(checks, 'reference_bf16', original_reference)
+    monkeypatch.setattr(checks, 'reference_fp64_prefill',
+                        lambda *_: pytest.fail('FP64 diagnostics must not replace acceptance'))
+    assert checks.reference_prefill(*inputs) is expected
+    assert checks.DOWN_TOLERANCE == dict(rtol=0.015625, atol=2e-5)
+    assert checks.OUTPUT_TOLERANCE == dict(rtol=0.01, atol=0.005)
+
+
+@pytest.mark.parametrize('shape', ('qwen38', 'qwen4'))
+@pytest.mark.parametrize('rows', (65, 128))
+def test_extended_graph_scenario_uses_public_prefill(bench, shape, rows):
+    """Graph timing must preserve the real route, numerical oracle and workspace ownership."""
+    import torch
+    from types import SimpleNamespace
+    if torch.version.hip is None or not torch.cuda.is_available():
+        pytest.skip('ROCm GPU required')
+    with torch.inference_mode():
+        dep = bench.dependencies(no_baselines=True)
+        cases, template = [], None
+        for seed in (921, 922):
+            x, wd, wu = bench.make_inputs(rows, seed, shape)
+            c = bench.Case(rows, x, wd, wu, SimpleNamespace(phase='decode'), dep,
+                           prepared_template=template)
+            template = c.reader
+            cases.append(c)
+            assert not c.native_decode and c.kernel_route == 'prefill'
+            assert c.p.dtype == torch.bfloat16 and c.p.shape == (rows, c.shape.r)
+            bench.decode_stage_check(c)
+        assert cases[0].reader is cases[1].reader
+        assert cases[0].p.data_ptr() != cases[1].p.data_ptr()
+        assert cases[0].y.data_ptr() != cases[1].y.data_ptr()
+        if shape == 'qwen4':
+            assert cases[0].queue.data_ptr() != cases[1].queue.data_ptr()
+        records = []
+        calls = [lambda c=c, i=i: bench.capture_total_call(c, i, len(cases), records)
+                 for i, c in enumerate(cases)]
+        graph = bench.capture(calls + calls)
+        assert len(records) == 4
+        assert all(r['logical_shape'] == [rows, cases[0].shape.r] for r in records)
+        for _ in range(2):
+            for c in cases:
+                c.x.mul_(.99).add_(.015625)
+                c.y.fill_(float('nan'))
+            graph.replay()
+            for c in cases:
+                bench.fp64_check(c, bench.reference)
+
+
+def _scaling_reports(directory, *, mode='eager', different_gpu=False):
+    for shape, value in (('qwen38', 10.), ('qwen4', 8.)):
+        records = [dict(type='hardware', phase='setup', shape=shape,
+                        gpu=7 if different_gpu and shape=='qwen4' else 6),
+                   dict(type='environment', phase='prefill', shape=shape,
+                        protocol={'mode':mode}, torch='same', hip='same', gpu='same', arch='same',
+                        compute_units=80, sources={'kernel':'same'}),
+                   dict(type='result', phase='prefill', shape=shape, rows=128, complete=True,
+                        timed_outputs_bitexact=True,
+                        timings={s:{'elapsed_us':value} for s in ('down','up','total')}),
+                   dict(type='summary', phase='prefill', shape=shape, complete=True, rows=[128])]
+        (directory/f'perf.{shape}.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in records))
+
+
+def test_scaling_reference_and_protocol_guards(tmp_path):
+    compare = load_module('gr_read_shape_scaling_test', 'benchmarks/gr_read/compare_shape_scaling.py')
+    _scaling_reports(tmp_path)
+    result = compare.compare_phase(tmp_path, 'prefill', .64)
+    total = result['results'][0]['metrics']['total']
+    assert total['reference_us'] == pytest.approx(6.4)
+    assert total['ratio_to_reference'] == pytest.approx(1.25)
+    assert total['excess_us'] == pytest.approx(1.6)
+    _scaling_reports(tmp_path, mode='cuda_graph')
+    with pytest.raises(ValueError, match='requires eager'):
+        compare.compare_phase(tmp_path, 'prefill', .64)
+    _scaling_reports(tmp_path, different_gpu=True)
+    with pytest.raises(ValueError, match='same physical GPU'):
+        compare.compare_phase(tmp_path, 'prefill', .64)
+
+
+def test_scaling_band_comparison_discloses_code_changes(tmp_path):
+    compare = load_module('gr_read_band_scaling_test', 'benchmarks/gr_read/compare_shape_scaling.py')
+    _scaling_reports(tmp_path)
+    left, right = [tmp_path/f'perf.{s}.jsonl' for s in ('qwen38', 'qwen4')]
+    records = [json.loads(line) for line in right.read_text().splitlines()]
+    records[1]['sources']['kernel'] = 'candidate'
+    right.write_text(''.join(json.dumps(r)+'\n' for r in records))
+    with pytest.raises(ValueError, match='mismatched sources'):
+        compare.compare_reports(left,right,'prefill',.64,rows=[128])
+    result = compare.compare_reports(left,right,'prefill',.64,rows=[128],allow_source_differences=True)
+    assert result['source_differences'] == {'kernel': {'qwen38':'same', 'qwen4':'candidate'}}
+    with pytest.raises(ValueError, match='present in both'):
+        compare.compare_reports(left,right,'prefill',.64,rows=[65],allow_source_differences=True)
+    records[1]['protocol']['mode'] = 'cuda_graph'
+    right.write_text(''.join(json.dumps(r)+'\n' for r in records))
+    with pytest.raises(ValueError, match='requires eager'):
+        compare.compare_reports(left,right,'prefill',.64,rows=[128],allow_source_differences=True)
 
 
 @pytest.mark.parametrize('fail_first', (False, True))

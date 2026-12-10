@@ -13,9 +13,9 @@ Qwen4 prefill 的生产矩阵计算使用 **BF16 MFMA / FP32 累加**。Down 对
 
 D 先直接 RNE 为 BF16，再执行 SiLU(D/4) 并舍入为 BF16 P。正常范围使用 FP32 exp/div；很小输入和负值下溢尾部使用标量 FP64。全部 65,536 种 BF16 输入编码继续对照独立 FP64 oracle。Up 仍为 BF16 MFMA / FP32 累加，不在 logits 上增加 BF16 舍入。
 
-Qwen4 的 P/Y 容差仍为 `rtol=0.015625, atol=2e-5` / `rtol=0.01, atol=0.005`。独立 FP64 oracle、D/P/Y 边界和已知失败案例保留；Torch BF16 reference 用于框架差异对照。权重 N16/K32 preshuffle 和 Up H64 交错布局保持不变。
+两种形状的 prefill 都以原 Qwen3.8 `reference_bf16` 验收，P/Y 容差为 `rtol=0.015625, atol=2e-5` / `rtol=0.01, atol=0.005`。Decode 保留原 FP64 reference 和原容差。独立 FP64 prefill oracle 与额外舍入边界探针保留作诊断，不替换原验收标准，也不要求 P 与 FP64 oracle 逐位一致。原标准下的超差仍须修复。权重 N16/K32 preshuffle 和 Up H64 交错布局保持不变。
 
-Qwen4 prefill 的 Down 配置为 M16/N16/BK32；当前 80-CU 设备的 T≤128 使用 8 个 K wave，其余使用 4 个。Up 仍为 M32/H64（N32）。每次调用额外申请一个 Int32 校正队列，元素数为 `ceil(T/16) * 16 * 4 * 130`；队列计数在 Down 中覆盖，无需清零 kernel。`run_down()` 的阶段时间包含 Down 和舍入校正两个 kernel，Total 包含三个 kernel。当前是通过精度验证的实现基础，大 prefill 的性能仍需优化，不能沿用上一版 FP64 路径的性能结论。
+Qwen4 prefill 的 Down 配置为 M16/N16/BK32；当前 80-CU 设备的 T≤128 使用 8 个 K wave，其余使用 4 个。Up 仍为 M32/H64（N32）。每次调用额外申请一个 Int32 校正队列，元素数为 `ceil(T/16) * 16 * 4 * 130`；队列计数在 Down 中覆盖，无需清零 kernel。`run_down()` 的阶段时间包含 Down 和舍入校正两个 kernel，Total 包含三个 kernel。这是 `30c2daf` 的历史实现检查点，目前正按原 Qwen3.8 标准逐档优化；未通过本档原标准的候选不会替换它。大 prefill 的性能仍需优化，不能沿用上一版 FP64 路径的性能结论。
 
 历史 FP64 MFMA 路径、高半字 LDS 转换、寄存器/预取优化及本次新路径的实验和负结果保存在 [优化记录](optimization_notes.md)。
 
@@ -51,11 +51,38 @@ assert y is out
 
 Qwen4 decode T1–32 的当前策略：T1–8 Down 用 8 个 K 分片、8 waves、BK128；T9–18 保留原 Down 配置；T19–32 Down 使用 BK512。Up 在 T1–64 用 8 waves，并仅在预载权重的小 batch 路径跳过无效物理行的激活计算。T33–64 的 Down 与 Qwen3.8 保留原配置，weight preshuffle 不变。Prefill 使用上文的补偿与舍入校正路径。针对 PR126 对照报告的 profiler 依据、逐档结果及验证边界见 [优化记录](optimization_notes.md)。
 
-Graph capture 前，用同一函数预热需要的 shape/配置和 device；缓存未命中时在 capture 内调用会明确报错。两种 shape 各自预热。Graph replay 复用捕获时的地址，输出随 replay 更新。框架传入 X24、实际只有 17 行有效时，编译/执行仍是 T24，P 始终为 `[4,24,R]`；有效前缀由框架消费。普通 X17 则只编译并执行 T17，不自动编译 1..17。Qwen4 当前所有 prefill T 共用同一配置；decode 仍按需要的实际 T 逐档预热。
+Graph capture 前，用同一函数预热需要的 shape/配置和 device；缓存未命中时在 capture 内调用会明确报错。两种 shape 各自预热。Graph replay 复用捕获时的地址，输出随 replay 更新。框架传入 X24、实际只有 17 行有效时，编译/执行仍是 T24，P 始终为 `[4,24,R]`；有效前缀由框架消费。普通 X17 则只编译并执行 T17，不自动编译 1..17。Qwen4 prefill 在 80CU 上分 T65–128 与 T≥129 两组配置；原生 decode 仍按需要的实际 T 逐档预热。
 
 外部 output 必须与输入 T/device 匹配、连续且 16B 对齐，不能与 X 或 packed 权重重叠。T=0 返回空输出且不编译、不 launch。接口用于推理，梯度输入需在 `torch.no_grad()` / `inference_mode()` 中使用。
 
 诊断时仍可构造 `GRReadPrefill(T, packed_down, packed_up, partial=p, output=y)`，通过 `run_down(x)` / `run_up(x)` 查看 P 或分阶段计时。准备对象持有的 Y 会被下一次对象调用覆盖；这一旧对象语义与函数的默认输出生命周期不同。
+
+## 交付测量协议与 64% 折算
+
+交付性能使用 `scripts/test_gr_read_perf.sh` / `bench_gr_read_compare.py` 的既有计时器：
+
+| 场景 | 计时 | 输入与采样 |
+|---|---|---|
+| Decode / MTP verify，T1–128 | CUDA/HIP Graph replay | 合成 BF16 输入/权重，100 对权重；seed707；每图两轮权重，每样本三次 replay，3 轮 × 7 样本 |
+| Prefill，原有 21 档 T65–65536 | eager `cudaPerf`，不加 Graph | 10 个独立 buffer；seed131；2 次预热、每阶段 10 个样本 |
+
+Down、Up、Total 分别计时；Total 始终调用 `gr_read(..., output=out)`，内部申请 P（Qwen4 prefill 另申请校正队列），复用 Y。Packing、JIT 和正确性检查不在计时区间。`cudaPerf` 原有的事件与测前 GPU sleep 保留，不能换成私有全 Graph 实验再混入交付表。
+
+Graph 是测量场景，生产分流阈值仍为 T64。T65–128 的 Graph 测量调用公共 prefill 路径，使用该路径原有精度基准，并导出 `kernel_route` / `accuracy_reference`。Prefill 原 21 档不变，所以 T65/96/128 同时在 Graph 和 eager 表中出现，必须分开比较。原 accuracy CLI 仍按原生 decode T1–64 校验；新增范围由性能入口自身的前后输入及阶段检查覆盖。
+
+两种形状的 K、R 各缩小到 80%，基础 GEMM FLOPs 与两份 BF16 权重字节数的比例都是 64%。按指定模型计算 `参考时间 = 0.64 × Qwen3.8`，`差距倍数 = Qwen4 / 参考时间`。这不是硬性时延定律：固定 launch 开销、X/Y 字节数及校正工作不会自动缩放为 64%。
+
+使用 GPU6、7 分别承载一种场景，使每组两种模型的对比在同卡完成；只跳过本次不需要的冻结性能对照，PyHIP 的采样协议不变：
+
+```bash
+./scripts/test_gr_read_perf.sh --gpu 6 --phase decode --no-baselines --output-dir /tmp/gr-read-decode-new
+./scripts/test_gr_read_perf.sh --gpu 7 --phase prefill --no-baselines --output-dir /tmp/gr-read-prefill-new
+python3 benchmarks/gr_read/compare_shape_scaling.py \
+  --decode-dir /tmp/gr-read-decode-new --prefill-dir /tmp/gr-read-prefill-new \
+  --scale 0.64 --output-dir /tmp/gr-read-scaling-new
+```
+
+比较工具要求同场景的两种模型使用同一 GPU、版本、源码、行数和采样参数，并拒绝把 Graph 当作 prefill eager。输出包含逐档 Down/Up/Total 的实测值、64% 参考、差距倍数及绝对差。真实权重全 Graph 的历史私有实验保留为实验记录，不作为这套交付协议的结果。
 
 ## 性能数据
 
@@ -202,7 +229,7 @@ python3 benchmarks/gr_read/bench_gr_read_compare.py --gpu 2 --no-baselines
 Decode 对全部 T1–64 按真实 T 编译和缓存，不采用固定七档表。Prefill 保留按真实 T 的现有配置选择，相同配置跨 T 复用编译产物；没有运行时 autotune。
 本轮曾对 prefill 的 pow2 配置选型做同址测试，T2049 回退 34.67%，部分大 batch 回退约 5.2%，因此保留原选型。配置缓存无需以牺牲真实行数的选型为代价。
 
-80CU 上的小 prefill 配置如下：
+Qwen3.8 在 80CU 上的小 prefill 配置如下（公共入口的 prefill 从 T65 开始）：
 
 | T | Down M / waves / N splits / BK | Up M / N splits | Down swizzle shift |
 | --- | --- | --- | --- |
@@ -217,7 +244,7 @@ Decode 对全部 T1–64 按真实 T 编译和缓存，不采用固定七档表�
 
 ### 框架侧编译预热：MI308X / 80CU 的建议档位
 
-**以下表格针对 Qwen3.8 的 MI308X、gfx942、80CU、BF16 配置，覆盖输入 T65–65536。Qwen4 prefill 当前只需预热其单一配置。** `common.py` 中的配置选择使用该机器上实测校准的 CTA 轮数成本和 tile 参数，是经验公式；中间 T 通过公式选择配置，不表示每个 T 都已实测最优。更换 GPU 型号、可用 CU 数或机器配置后，应重新做正确性与性能实测，再确认选型及预热档位。ROCm、Torch/FlyDSL 版本变化也应复验，不能直接把这张表当作跨机器的最优配置。
+**以下表格针对 Qwen3.8 的 MI308X、gfx942、80CU、BF16 配置，覆盖输入 T65–65536。Qwen4 prefill 当前可用 T65、T129 分别预热两组配置。** `common.py` 中的配置选择使用该机器上实测校准的 CTA 轮数成本和 tile 参数，是经验公式；中间 T 通过公式选择配置，不表示每个 T 都已实测最优。更换 GPU 型号、可用 CU 数或机器配置后，应重新做正确性与性能实测，再确认选型及预热档位。ROCm、Torch/FlyDSL 版本变化也应复验，不能直接把这张表当作跨机器的最优配置。
 
 框架以最终传给 `gr_read` 的 `x.shape[0]` 为准安排预热：decode 的 T1–64 按实际需要的行数分别预热；prefill 按配置组合复用编译产物。当前 80CU 选型在 T65–65536 内共有 **11 种 Down/Up 配置组合**，可在加载权重后、Graph capture 前，选择每组一个代表 T 调用 `gr_read()`：
 
@@ -284,7 +311,7 @@ Triton 部分固定本轮已测的 SGLang checkout `1b5e190695300821eff9c393af5c
 
 默认 BF16 固定形状下，decode T1–16 使用 Triton persistent，T17–32 使用 Torch compile；prefill 使用 Torch compile。结果标为 Frozen baseline，并记录源码及 Torch/Triton 版本。测量从已归一化的 X 开始，不包含 RMSNorm、TP 通信或整个模型。
 
-两个入口都支持 `--phase all/decode/prefill`，默认 all。指定一个 phase 时可用 `--rows` / `--batches`；同时运行两阶段时用 `--decode-rows` 和 `--prefill-rows`。Decode 默认覆盖全部 T1–64，benchmark 的 Down/Up/Total/Frozen baseline 分别捕获 Graph；prefill 的 Graph 开关与采样方式保持原样。
+两个入口都支持 `--phase all/decode/prefill`，默认 all。指定一个 phase 时可用 `--rows` / `--batches`；同时运行两阶段时用 `--decode-rows` 和 `--prefill-rows`。性能入口的 decode/verify 默认覆盖 T1–128，Down/Up/Total/Frozen baseline 分别捕获 Graph；prefill 保留 eager cudaPerf、不加 Graph。原 accuracy CLI 的 native decode 默认仍为 T1–64，其兼容性能调用沿用显式传递的行数；正式全性能交付使用上述 shell 入口。
 
 
 ### Decode 与 prefill 的测法不同

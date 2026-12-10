@@ -28,8 +28,9 @@ if $show_help; then
     cat <<'EOF'
 Usage: scripts/test_gr_read_perf.sh [--output-dir NEW_DIR] [--python PYTHON] [benchmark options]
 
-Default: GPU 0, both qwen38/qwen4, decode T1..64 and all 21 prefill rows,
+Default: GPU 0, both qwen38/qwen4, decode/verify T1..128 and all 21 prefill rows,
 Down/Up/Total and frozen baselines. Decode uses Graph; prefill uses eager timing.
+T65..128 Graph measurements call the public prefill kernel route unchanged.
 Reports: console.log, perf.qwen38.{jsonl,md}, perf.qwen4.{jsonl,md}.
 The default report directory is a fresh /tmp/pyhip-gr-read-perf.* directory.
 Use --gpu N, --shape qwen4, --phase prefill, etc. to override the defaults.

@@ -29,7 +29,7 @@
 3. `Qwen4-35B-A3B` 主干全部 81 对 HC 权重 × T65/128/512/1024/4096/8192/16384，共 567 例。
 4. `Qwen4-35B-A3B-FP8` 主干全部 81 对 BF16 HC 权重 × T128/4096/16384，共 243 例。
 
-后两步共 **810 个真实权重/shape 组合**，X 为随机 BF16；P/Y 对照独立 FP64 oracle，并检查 public/stage 输出逐位一致。RNG 沿用 seed=`7300+T`，权重按 down key 排序。主干为 80 对 attention/MLP 加 final mixer，MTP 由 pytest 抽样覆盖。P/Y 保持原容差，报告额外记录 P 是否逐位一致。Qwen3.8 保留现有兼容性验收路径，Qwen4 的 FP64 舍入规则见下文。
+后两步共 **810 个真实权重/shape 组合**，X 为随机 BF16；P/Y 对照原 Qwen3.8 `reference_bf16` 和原容差，并检查 public/stage 输出逐位一致。RNG 沿用 seed=`7300+T`，权重按 down key 排序。主干为 80 对 attention/MLP 加 final mixer，MTP 由 pytest 抽样覆盖。报告额外记录 P 是否逐位一致，但不以此作为数值通过条件。`check_model_weights.py --fp64-diagnostics` 可额外记录独立 FP64 的逐项误差，不改变原验收条件。
 
 默认模型根目录为 `PYHIP_GR_READ_MODELS` 或 `/models`，要求三份 checkpoint 都存在；缺失会报错。只有显式 `--skip-model-weights` 才排除 checkpoint pytest 和 810 例扩展检查，并在日志注明，不能算真实权重验收通过。普通 pytest 的 checkpoint 缺失 skip 行为仍保持。脚本不安装依赖，不更改 GPU 设置。
 
@@ -109,7 +109,19 @@ Qwen4 decode 的分片数由 `decode_split_k()` 统一选择，准备对象记�
 
 ## 数值与历史验收说明
 
-Qwen4 prefill 的验收基准是 `reference_fp64_prefill`：原始权重的 FP64 dot → 直接 RNE 为 BF16 D → FP64 SiLU(D/4) → 直接 RNE 为 BF16 P → FP64 Up/sigmoid/branch mean → 直接 RNE 为 BF16 Y。Up logits 不增加 BF16 舍入。Oracle 用二进制幂缩放和 `torch.round` 实现 RNE，与 kernel 的位运算实现独立；避免普通 FP64→BF16 cast 经 FP32 造成两次舍入。
+Qwen3.8 和 Qwen4 prefill 的交付验收都使用原 `reference_bf16`，其公式和 P/Y 容差没有变化。Decode 继续使用原 `decode_reference`（FP64），Down partial 继续对照实际 K 分段的 FP64 dot。不能仅因 Qwen4 尺寸变化而替换 oracle 或增加位级一致条件。
+
+`reference_fp64_prefill` 作为独立诊断保留：原始权重的 FP64 dot → 直接 RNE 为 BF16 D → FP64 SiLU(D/4) → 直接 RNE 为 BF16 P → FP64 Up/sigmoid/branch mean → 直接 RNE 为 BF16 Y。Oracle 用二进制幂缩放和 `torch.round` 实现 RNE，与 kernel 位运算独立，避免普通 FP64→BF16 cast 经 FP32 两次舍入。
+
+此前新增的中点抵消、K 分片微小项和极端指数探针仍在 `test_gr_read_precision.py`，标记为 `fp64_prefill_diagnostic`；默认交付检查会明确列出这些诊断为 skipped。需要调查 FP64 差异时单独运行，结果不混入原标准验收：
+
+```bash
+HIP_VISIBLE_DEVICES=7 PYTHONPATH=src python3 -m pytest -q -ra \
+  tests/ops/gr_read/test_gr_read_precision.py \
+  --fp64-prefill-diagnostics -m fp64_prefill_diagnostic
+```
+
+直接 RNE 和 SiLU helper 自身的穷举检查、真实 checkpoint 已知超差点、K 首尾地址、storage offset、Graph/guard、跨设备/stream 检查继续运行。数值回归以原 reference 和原容差检查；同一实现重放和 public/stage 一致性仍逐位检查。
 
 Qwen4 Down 现使用 BF16 MFMA / FP32 短段累加与 TwoSum 补偿，并对不确定 BF16 舍入结果进行选择性校正。生产路径不使用 FP64 MFMA；最终合并、舍入区间判断、极端 SiLU 和极少数校正仍可使用标量 FP64。P/Y 仍是 BF16，preshuffle 布局不变。原 P/Y 容差分别为 `rtol=0.015625, atol=2e-5` 和 `rtol=0.01, atol=0.005`，没有放宽。Decode reference 和 Qwen3.8 验收路径保持原样。
 

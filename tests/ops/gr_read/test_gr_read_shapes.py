@@ -15,7 +15,7 @@ from pyhip.ops.gr_read.flydsl.common import preshuffle_weight
 from pyhip.ops.gr_read.flydsl.shapes import QWEN38, QWEN4, decode_split_k, shape_from_weights
 from pyhip.testing.gr_read import (
     assert_decode_close, capture_decode, check_batch, check_decode_stages,
-    decode_reference, guarded, make_decode_inputs, reference_prefill, round_fp64_to_bf16,
+    decode_reference, guarded, make_decode_inputs, reference_prefill, DOWN_TOLERANCE,
 )
 
 
@@ -98,9 +98,9 @@ def test_qwen4_vector_load_coordinates(gpu, rows, offset):
     partial, sp = placed(torch.empty((rows, 256), dtype=x.dtype, device=gpu))
     before_x, before_w = x.clone(), pd.clone()
     reader = GRReadPrefill(rows, pd, pu, partial=partial)
-    expected = round_fp64_to_bf16(torch.nn.functional.silu(x[:, indices].double() * signs.double() / 4))
+    expected, _ = reference_prefill(x, wd, wu)
     actual = reader.run_down(x)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(actual, expected, **DOWN_TOLERANCE)
     assert torch.equal(x, before_x) and torch.equal(pd, before_w)
     for tensor, storage in ((x, sx), (pd, sw), (partial, sp)):
         assert torch.all(storage[:offset] == 97)
@@ -246,7 +246,7 @@ def test_qwen4_graph_scratch_guards(gpu, rows, monkeypatch):
             expected = decode_reference(x[:live], wd, wu)
         else:
             expected_p, expected_y = reference_prefill(x[:live], wd, wu)
-            torch.testing.assert_close(partial[:live], expected_p, rtol=0, atol=0)
+            torch.testing.assert_close(partial[:live], expected_p, **DOWN_TOLERANCE)
             expected = expected_y.double()
         assert_decode_close(output[:live], expected, 'Qwen4 poisoned scratch replay')
         for _, storage in allocations:

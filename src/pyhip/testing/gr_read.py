@@ -203,9 +203,11 @@ def reference_fp64_prefill(x, w_down, w_up):
 
 
 def reference_prefill(x, w_down, w_up):
-    """Qwen4 uses the independent FP64 oracle; Qwen3.8 retains its reference."""
-    if (x.shape[1], w_down.shape[0]) == (8192, 256):
-        return reference_fp64_prefill(x, w_down, w_up)
+    """Use the original Qwen3.8 BF16 acceptance reference for both shapes.
+
+    reference_fp64_prefill remains available for independent diagnostics. It
+    must not silently replace the delivered reference for the Qwen4 port.
+    """
     return reference_bf16(x, w_down, w_up)
 
 
@@ -448,17 +450,18 @@ def release_buffers():
 
 
 
-def selected_rows(parser, args):
+def selected_rows(parser, args, *, decode_max_rows=DECODE_MAX_ROWS, decode_default_rows=None):
     if args.rows is not None:
         if args.phase == "all": parser.error("use --decode-rows / --prefill-rows with --phase all")
         if args.decode_rows is not None or args.prefill_rows is not None:
             parser.error("--rows cannot be combined with phase-specific rows")
         if args.phase == "decode": args.decode_rows = args.rows
         else: args.prefill_rows = args.rows
-    args.decode_rows = args.decode_rows or list(range(1, DECODE_MAX_ROWS + 1))
+    args.decode_rows = args.decode_rows or list(
+        decode_default_rows if decode_default_rows is not None else range(1, DECODE_MAX_ROWS + 1))
     args.prefill_rows = args.prefill_rows or list(DEFAULT_BATCHES)
-    if any(not 1 <= r <= DECODE_MAX_ROWS for r in args.decode_rows):
-        parser.error(f"decode rows must be in 1..{DECODE_MAX_ROWS}")
+    if any(not 1 <= r <= decode_max_rows for r in args.decode_rows):
+        parser.error(f"decode rows must be in 1..{decode_max_rows}")
     if any(r <= DECODE_MAX_ROWS for r in args.prefill_rows):
         parser.error(f"prefill benchmark rows start at {DECODE_MAX_ROWS + 1}")
     if any(len(set(rs)) != len(rs) for rs in (args.decode_rows, args.prefill_rows)):

@@ -445,3 +445,24 @@ SiLU 穷举 65,536 个 BF16 输入：原 approximate reciprocal 有 21 个有限
 最终 ATT：主 Down 的 other/barrier/VMEM-wait 约 43%/30%/22%；校正 kernel 的 VMEM-wait 为 89%–91%；Up 仍以访存 stall 为主。`functools.py` 的热点是 debug 聚合，应按具体 ISA 判读。校正单包预取候选只获得小幅局部收益，未纳入本轮已验收版本。ISA 复核两种 Down 配置均无 FP64 MFMA，FP32 round mode=0，TwoSum 无 reassociation，spill/scratch=0。243 次公共 trace 调用均按三个 kernel 的顺序提交；检查必须按 Dispatch_Id 排序，CSV 原始行顺序并非提交顺序。
 
 完整分析：`/app/ai-framework-labs-private/hyperconnection/qwen4/gr_read_bf16_precision_rework.md`。全部实验、负结果、重跑记录、源代码快照和原始样本位于 `bf16_accuracy_20261210/`，最终验收见 `verification.json`，版本/文件身份见 `manifest.json`。只使用 GPU6、7，FlyDSL 保持 0.5.5。
+
+## 2026-12-10：恢复原 Qwen3.8 标准并按档重新优化
+
+本节取代前文将独立 FP64 prefill oracle 作为 Qwen4 交付标准的要求；前文是历史记录。用户要求这是 Qwen3.8 的 Qwen4 尺寸适配，参考函数、容差、Graph/eager 方法必须对齐原版。
+
+Prefill 的默认参考恢复为两种尺寸共用的 `reference_bf16`，P/Y 容差仍为 `rtol=0.015625, atol=2e-5` / `rtol=0.01, atol=0.005`。Decode 的原 FP64 reference、partial 的对应 K 段 FP64 dot 和容差不变。原参考/断言函数 AST 未修改。FP64 prefill oracle 仍独立保留；后来增加的 13 个中点、K 分段微小项和极端指数位级探针改为显式诊断，默认 pytest 清楚列出 skipped 原因，使用 `--fp64-prefill-diagnostics` 可运行。真实 checkpoint 已知超差坐标继续按原 reference 和原容差检查；public/stage 和同一输入重放仍逐位一致。
+
+计时继续使用原交付入口：decode/verify Graph（100 对合成权重、每图两轮、每样本三次 replay、3×7 样本）；prefill eager `cudaPerf`（10 buffers、2 warmups、10 samples）。T65–128 的 Graph 场景调用真实 prefill 路由，不改数值语义，原 21 个 eager prefill 尺寸保留。对照目标为同卡原协议 Qwen3.8 的耗时 ×64%。`compare_shape_scaling.py` 可显式选档复用完整基线；代码版本不同必须显式允许并导出全部源码哈希差异，不放宽 GPU/协议/行数匹配。
+
+顺序为 T1–32、T33–64、T65–128、T256–512、T1024–4096、T8192–65536，只用 GPU6、7，FlyDSL 0.5.5。
+
+- T1–32：原配置相对 64% 折算目标为 1.12–1.37×。T16 加大 Down BK、增加 split 均退化；Up BK 和偶数尾部两步预取只变化约 0.3%–0.4%，未当作收益合入。
+- T33–64：相对折算目标为 1.21–1.25×。T64 当前 Total 20.515 µs；Up M32 初筛 22.343 µs，全部预载 20.582 µs，Down split2/W8/BK256 为 25.310 µs，LDS 复用 20.550 µs，均未采用。GPU7 初筛不用于宣称对 GPU6 的微小收益。复用用户 skill 的 ATT 分析器复查已有 T64 trace：Up VMEM load/wait 合计约 58% stall，并不是 HBM 饱和率。
+- T65–128：Qwen3.8 Down 尺寸适配和 K256 FP32 分段/补偿候选，用原 Graph 协议测得 T65/96/128 Total 为 31.786/33.145/34.241 µs。原始 T128 的两个 P 超差点已修复，但扩大验收后仍失败，不能只凭基准点通过合入。
+- K64 分段候选完成全部 T65–128 ×81 对真实权重 ×两个 X 状态，共 10,368 次检查：27 个 P、4 个 Y 超出原容差，明确为 FAIL。K64 未计时，不套用 K256 数字。换入 reference P 后四个 Y 都通过，问题来自 Down。27 个 P 中有 23 个候选与独立 FP64 一致而 Torch 不同，说明继续追求 FP64 位级一致不能替代原标准。
+
+当前生产 kernel、配置、preshuffle 与 `30c2daf` 逐文件相同，所有本轮性能候选仍为私有实验，Qwen3.8 不受影响。当前生产实现使用恢复后的入口运行 GPU6 pytest：267 passed、13 个额外 FP64 诊断显式 skipped；最新 CPU runner/比较工具 16 passed。这些通过数不包含上述失败候选，也不是完整 810-case 新参考 sweep 的通过声明。
+
+额外确认 GPU6/7 跨设备/stream 9 项通过，当前生产 T128 的 81 对真实权重按原 P/Y 容差通过，public/stage 逐位一致。该报告中 P 对 reference 的 `p_bitexact=false` 不影响通过，因为原标准使用数值容差。FP64 诊断单独记录，未替换通过条件。
+
+详细逐档记录和命令：`/app/ai-framework-labs-private/hyperconnection/qwen4/gr_read_aligned_optimization.md`。全部候选、负结果、冻结标准、原始样本、逐点误差诊断和 `aligned_contract.json` 位于同目录的 `aligned_qwen38_20261210/`。暂不推进后续大 prefill 的生产修改，先解决本档原标准下的失败。

@@ -27,7 +27,9 @@ while (($#)); do
 Usage: scripts/test_gr_read_accuracy.sh [options]
 
 Default: full GR read pytest + both shapes' complete decode/prefill accuracy
-matrices + 810 Qwen4 real-weight prefill/FP64 cases. No performance sampling.
+matrices + 810 Qwen4 real-weight prefill cases. No performance sampling.
+Both shapes use the original Qwen3.8 BF16 prefill reference and tolerances.
+The independent FP64 prefill probes remain available separately as diagnostics.
   --gpus 0,1             Physical GPUs; default 0,1 includes cross-device checks.
   --gpu N                Use one GPU (cross-device checks will not execute).
   --models-root DIR      Checkpoint root; default PYHIP_GR_READ_MODELS or /models.

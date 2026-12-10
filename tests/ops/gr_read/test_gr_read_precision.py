@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""FP64 oracle and rounding-boundary regressions for Qwen4 prefill."""
+"""Original-standard regressions and independent FP64 prefill diagnostics."""
 import json
 import math
 import os
@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from pyhip.testing.gr_read import (
-    DOWN_TOLERANCE, OUTPUT_TOLERANCE, reference_fp64_prefill, round_fp64_to_bf16,
+    DOWN_TOLERANCE, OUTPUT_TOLERANCE, reference_prefill, reference_fp64_prefill, round_fp64_to_bf16,
 )
 
 
@@ -151,6 +151,7 @@ def test_high_half_lds_all_bf16_encodings(gpu):
 
 @pytest.mark.parametrize('rows', (1, 65, 1024))
 @pytest.mark.parametrize('k_base', (0, 8096))
+@pytest.mark.fp64_prefill_diagnostic
 def test_qwen4_down_midpoint_cancellation(gpu, rows, k_base):
     from pyhip.ops.gr_read import prepare_weights
     from pyhip.ops.gr_read.flydsl import GRReadPrefill
@@ -170,6 +171,7 @@ def test_qwen4_down_midpoint_cancellation(gpu, rows, k_base):
 
 
 @pytest.mark.parametrize('rows', (65, 80, 81, 128))
+@pytest.mark.fp64_prefill_diagnostic
 def test_qwen4_small_down_split_boundaries(gpu, rows):
     """Tiny terms within a K4 and across every K1024/K2048 split must survive."""
     from pyhip.ops.gr_read import prepare_weights
@@ -193,6 +195,7 @@ def test_qwen4_small_down_split_boundaries(gpu, rows):
 
 
 @pytest.mark.parametrize('rows,prefix,row,col,field', (
+    (128, 'layers.27.attn_hyper_connection', 5, 46, 'p'),
     (128, 'layers.31.mlp_hyper_connection', 70, 61, 'p'),
     (16384, 'layers.0.mlp_hyper_connection', 4786, 9, 'y'),
 ))
@@ -219,7 +222,7 @@ def test_checkpoint_rounding_regressions(gpu, rows, prefix, row, col, field):
     pd, pu = prepare_weights(wd, wu)
     reader = GRReadPrefill(len(x), pd, pu)
     actual = reader(x)
-    p_ref, y_ref = reference_fp64_prefill(x, wd, wu)
+    p_ref, y_ref = reference_prefill(x, wd, wu)
     torch.testing.assert_close(reader.partial, p_ref, **DOWN_TOLERANCE)
     torch.testing.assert_close(actual, y_ref, **OUTPUT_TOLERANCE)
     torch.testing.assert_close(gr_read(x, pd, pu), actual, rtol=0, atol=0)
@@ -259,6 +262,7 @@ def test_qwen4_full_correction_queue_replay(gpu, rows):
 
 
 @pytest.mark.parametrize('case', ('small_operand', 'bf16_subnormal', 'fp32_overflow_cancel'))
+@pytest.mark.fp64_prefill_diagnostic
 def test_qwen4_rounding_repair_extreme_exponents(gpu, case):
     """Exponent guards must cover lost subnormals and intermediate FP32 overflow."""
     from pyhip.ops.gr_read import prepare_weights
