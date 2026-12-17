@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="455" viewBox="0 0 960 455" font-family="'Segoe UI','Microsoft YaHei','PingFang SC','Noto Sans CJK SC',sans-serif" font-size="12">
+  <defs>
+    <marker id="ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1565c0"/></marker>
+    <marker id="ag" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2e7d32"/></marker>
+  </defs>
+  <style>.h{paint-order:stroke;stroke:#fff;stroke-width:4px;stroke-linejoin:round}</style>
+  <rect width="960" height="455" fill="#fff"/>
+  <text x="20" y="30" font-size="18" font-weight="bold" fill="#212121">图 7　GPU0→GPU1 与 GPU1→GPU0 是两套独立的通道</text>
+
+  <!-- GPU0 -->
+  <rect x="20" y="50" width="330" height="310" rx="10" fill="#fafafa" stroke="#9e9e9e"/>
+  <text x="185" y="76" font-size="15" font-weight="bold" text-anchor="middle" fill="#212121">GPU（OAM 0）</text>
+  <rect x="40" y="92" width="290" height="52" rx="6" fill="#eceff1" stroke="#455a64"/>
+  <text x="185" y="114" font-weight="bold" text-anchor="middle" fill="#263238">kernel：put 到 GPU1 的缓冲</text>
+  <text x="185" y="134" font-size="11" text-anchor="middle" fill="#546e7a">用 getSdmaQueue(0, 1, c) 的队列</text>
+  <rect x="40" y="158" width="290" height="56" rx="6" fill="#f3e5f5" stroke="#6a1b9a"/>
+  <text x="185" y="181" font-weight="bold" text-anchor="middle" fill="#4a148c">SDMA 引擎 14（2·T，T = 7）</text>
+  <text x="185" y="201" font-size="11" text-anchor="middle" fill="#4a148c">0→1 通道 0 的队列</text>
+  <rect x="40" y="224" width="290" height="56" rx="6" fill="#f3e5f5" stroke="#6a1b9a"/>
+  <text x="185" y="247" font-weight="bold" text-anchor="middle" fill="#4a148c">SDMA 引擎 15（奇数兄弟）</text>
+  <text x="185" y="267" font-size="11" text-anchor="middle" fill="#4a148c">0→1 通道 1 的队列</text>
+  <rect x="40" y="294" width="290" height="50" rx="6" fill="#e8f5e9" stroke="#2e7d32"/>
+  <text x="185" y="324" text-anchor="middle" fill="#1b5e20">HBM</text>
+
+  <!-- GPU1 -->
+  <rect x="610" y="50" width="330" height="310" rx="10" fill="#fafafa" stroke="#9e9e9e"/>
+  <text x="775" y="76" font-size="15" font-weight="bold" text-anchor="middle" fill="#212121">GPU（OAM 1）</text>
+  <rect x="630" y="92" width="290" height="52" rx="6" fill="#eceff1" stroke="#455a64"/>
+  <text x="775" y="114" font-weight="bold" text-anchor="middle" fill="#263238">kernel：put 到 GPU0 的缓冲</text>
+  <text x="775" y="134" font-size="11" text-anchor="middle" fill="#546e7a">用 getSdmaQueue(1, 0, c) 的队列</text>
+  <rect x="630" y="158" width="290" height="56" rx="6" fill="#f3e5f5" stroke="#6a1b9a"/>
+  <text x="775" y="181" font-weight="bold" text-anchor="middle" fill="#4a148c">SDMA 引擎 14（2·T，T = 7）</text>
+  <text x="775" y="201" font-size="11" text-anchor="middle" fill="#4a148c">1→0 通道 0 的队列</text>
+  <rect x="630" y="224" width="290" height="56" rx="6" fill="#f3e5f5" stroke="#6a1b9a"/>
+  <text x="775" y="247" font-weight="bold" text-anchor="middle" fill="#4a148c">SDMA 引擎 15（奇数兄弟）</text>
+  <text x="775" y="267" font-size="11" text-anchor="middle" fill="#4a148c">1→0 通道 1 的队列</text>
+  <rect x="630" y="294" width="290" height="50" rx="6" fill="#e8f5e9" stroke="#2e7d32"/>
+  <text x="775" y="324" text-anchor="middle" fill="#1b5e20">HBM</text>
+
+  <!-- link -->
+  <text x="480" y="112" font-size="13" font-weight="bold" text-anchor="middle" fill="#333">xGMI 链路（全双工）</text>
+  <text x="480" y="130" font-size="11" text-anchor="middle" fill="#616161">每个方向 64 GB/s，实测约 45–48 GB/s</text>
+  <text x="480" y="168" text-anchor="middle" class="h" fill="#0d47a1">0→1：GPU0 的引擎 14/15 写 GPU1 的 HBM</text>
+  <line x1="332" y1="218" x2="627" y2="314" stroke="#1565c0" stroke-width="2.5" marker-end="url(#ab)"/>
+  <line x1="628" y1="218" x2="333" y2="314" stroke="#2e7d32" stroke-width="2.5" marker-end="url(#ag)"/>
+  <text x="480" y="352" text-anchor="middle" class="h" fill="#1b5e20">1→0：GPU1 的引擎 14/15 写 GPU0 的 HBM</text>
+
+  <!-- notes -->
+  <text x="20" y="392" fill="#212121">connect(0,1) 在 GPU0 上建队列，connect(1,0) 在 GPU1 上建队列；多进程时各由本卡的进程调用，队列属于创建它的进程。</text>
+  <text x="20" y="414" fill="#212121">OAM 表里 T[0][1] = T[1][0] = 7，所以两边都用引擎 14 和 15；引擎号是卡内编号，这是两张卡上的 4 个不同的物理引擎。</text>
+  <text x="20" y="436" fill="#616161">dst 必须是 src 进程里可访问的对端地址（IPC 映射或对称堆），因为引擎用 src 进程的 GPU 页表翻译地址。</text>
+</svg>

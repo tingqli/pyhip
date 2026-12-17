@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="395" viewBox="0 0 960 395" font-family="'Segoe UI','Microsoft YaHei','PingFang SC','Noto Sans CJK SC',sans-serif" font-size="12">
+  <rect width="960" height="395" fill="#fff"/>
+  <text x="20" y="30" font-size="18" font-weight="bold" fill="#212121">图 6　门铃页布局与奇数引擎的老问题（gfx942/gfx950，页内偏移，只画前半页）</text>
+
+  <!-- engine ranges -->
+  <text x="280" y="68" text-anchor="middle" font-weight="bold" fill="#6a1b9a">引擎 14 的门铃区 0xC60–0xCAF</text>
+  <text x="680" y="68" text-anchor="middle" font-weight="bold" fill="#1565c0">引擎 15 的门铃区 0xCB0–0xCFF</text>
+  <rect x="80" y="78" width="400" height="8" fill="#ce93d8"/>
+  <rect x="480" y="78" width="400" height="8" fill="#90caf9"/>
+
+  <!-- doorbell cells: 8 B each, 40 px -->
+  <g stroke="#9e9e9e">
+    <rect x="80" y="98" width="40" height="40" fill="#f3e5f5"/>
+    <rect x="120" y="98" width="40" height="40" fill="#f3e5f5"/>
+    <rect x="160" y="98" width="40" height="40" fill="#f3e5f5"/>
+    <rect x="200" y="98" width="40" height="40" fill="#f3e5f5"/>
+    <rect x="240" y="98" width="40" height="40" fill="#f3e5f5"/>
+    <rect x="280" y="98" width="40" height="40" fill="#f3e5f5"/>
+    <rect x="320" y="98" width="40" height="40" fill="#f3e5f5"/>
+    <rect x="360" y="98" width="40" height="40" fill="#f3e5f5"/>
+    <rect x="400" y="98" width="40" height="40" fill="#f3e5f5"/>
+    <rect x="440" y="98" width="40" height="40" fill="#f3e5f5"/>
+    <rect x="480" y="98" width="40" height="40" fill="#ffcdd2"/>
+    <rect x="520" y="98" width="40" height="40" fill="#ffcdd2"/>
+    <rect x="560" y="98" width="40" height="40" fill="#c8e6c9"/>
+    <rect x="600" y="98" width="40" height="40" fill="#c8e6c9"/>
+    <rect x="640" y="98" width="40" height="40" fill="#e3f2fd"/>
+    <rect x="680" y="98" width="40" height="40" fill="#e3f2fd"/>
+    <rect x="720" y="98" width="40" height="40" fill="#e3f2fd"/>
+    <rect x="760" y="98" width="40" height="40" fill="#e3f2fd"/>
+    <rect x="800" y="98" width="40" height="40" fill="#e3f2fd"/>
+    <rect x="840" y="98" width="40" height="40" fill="#e3f2fd"/>
+  </g>
+  <g font-size="11" text-anchor="middle" fill="#424242">
+    <text x="100" y="122">C60</text><text x="140" y="122">C68</text><text x="180" y="122">C70</text><text x="220" y="122">C78</text>
+    <text x="260" y="122">C80</text><text x="300" y="122">C88</text><text x="340" y="122">C90</text><text x="380" y="122">C98</text>
+    <text x="420" y="122">CA0</text><text x="460" y="122">CA8</text><text x="500" y="122">CB0</text><text x="540" y="122">CB8</text>
+    <text x="580" y="122">CC0</text><text x="620" y="122">CC8</text><text x="660" y="122">CD0</text><text x="700" y="122">CD8</text>
+    <text x="740" y="122">CE0</text><text x="780" y="122">CE8</text><text x="820" y="122">CF0</text><text x="860" y="122">CF8</text>
+  </g>
+  <rect x="400" y="94" width="160" height="48" fill="none" stroke="#c62828" stroke-width="2.5" stroke-dasharray="6,3"/>
+
+  <!-- 32 B blocks -->
+  <g fill="none" stroke="#757575" stroke-width="1.5">
+    <path d="M82,148 v8 h156 v-8"/>
+    <path d="M242,148 v8 h156 v-8"/>
+    <path d="M562,148 v8 h156 v-8"/>
+    <path d="M722,148 v8 h156 v-8"/>
+  </g>
+  <path d="M402,148 v8 h156 v-8" fill="none" stroke="#c62828" stroke-width="2.5"/>
+  <g font-size="11" text-anchor="middle" fill="#616161">
+    <text x="160" y="174">32 B 块 C60</text>
+    <text x="320" y="174">32 B 块 C80</text>
+    <text x="640" y="174">32 B 块 CC0</text>
+    <text x="800" y="174">32 B 块 CE0</text>
+  </g>
+  <text x="480" y="174" text-anchor="middle" font-weight="bold" fill="#c62828">共享块 CA0–CBF</text>
+
+  <!-- explanation -->
+  <text x="80" y="208" font-size="13" font-weight="bold" fill="#c62828">kernel 写门铃时按 32 字节块选引擎：共享块 CA0–CBF 被算作引擎 14 的。</text>
+  <text x="80" y="234" fill="#212121">老驱动：引擎 15 的 qid 0–3 的门铃是 0xCB0、0x1CB0、0xCB8、0x1CB8（红色是前半页的两个），都落在共享块里。</text>
+  <text x="80" y="254" fill="#212121">kernel 一写，请求被送到引擎 14；引擎 14 没有槽匹配这个地址，引擎 15 收不到新 wptr，拷贝永远不会开始。</text>
+  <text x="80" y="282" fill="#1b5e20">新驱动（amdkfd ee1379e6d7da）：奇数引擎的起点向上对齐到下一个完整的块，qid 0、2 改用 0xCC0、0xCC8（绿色）。</text>
+  <text x="80" y="310" fill="#616161">主机写门铃按精确范围路由，不受影响。mori 的 KernelCanRingSdmaDoorbell 用同样的规则判断 kernel 能否敲响；</text>
+  <text x="80" y="330" fill="#616161">老驱动上可设 MORI_SDMA_ALIGN_DEVICE_DOORBELL=1，先占住这 4 个槽，换到一条能敲响的队列。</text>
+
+  <!-- legend -->
+  <rect x="80" y="356" width="14" height="14" fill="#f3e5f5" stroke="#9e9e9e"/><text x="100" y="368" fill="#424242">引擎 14 的门铃</text>
+  <rect x="230" y="356" width="14" height="14" fill="#e3f2fd" stroke="#9e9e9e"/><text x="250" y="368" fill="#424242">引擎 15 的门铃</text>
+  <rect x="380" y="356" width="14" height="14" fill="#ffcdd2" stroke="#9e9e9e"/><text x="400" y="368" fill="#424242">老驱动：引擎 15 的 qid 0、2</text>
+  <rect x="600" y="356" width="14" height="14" fill="#c8e6c9" stroke="#9e9e9e"/><text x="620" y="368" fill="#424242">新驱动：引擎 15 的 qid 0、2</text>
+</svg>

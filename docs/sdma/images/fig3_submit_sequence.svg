@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="645" viewBox="0 0 960 645" font-family="'Segoe UI','Microsoft YaHei','PingFang SC','Noto Sans CJK SC',sans-serif" font-size="12">
+  <defs>
+    <marker id="ag" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2e7d32"/></marker>
+    <marker id="ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1565c0"/></marker>
+    <marker id="ao" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#ef6c00"/></marker>
+    <marker id="ap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6a1b9a"/></marker>
+  </defs>
+  <style>.h{paint-order:stroke;stroke:#fff;stroke-width:4px;stroke-linejoin:round}</style>
+  <rect width="960" height="645" fill="#fff"/>
+  <text x="20" y="30" font-size="18" font-weight="bold" fill="#212121">图 3　一个 lane 提交一次 put（初始 rptr = wptr = cachedWptr = committedWptr = 4096）</text>
+
+  <!-- participants -->
+  <rect x="5" y="50" width="170" height="46" rx="6" fill="#eceff1" stroke="#455a64"/>
+  <text x="90" y="70" font-size="13" font-weight="bold" text-anchor="middle" fill="#263238">kernel 的一个 lane</text>
+  <text x="90" y="88" font-size="11" text-anchor="middle" fill="#546e7a">在 XCD 上运行</text>
+  <rect x="195" y="50" width="170" height="46" rx="6" fill="#e8f5e9" stroke="#2e7d32"/>
+  <text x="280" y="70" font-size="13" font-weight="bold" text-anchor="middle" fill="#1b5e20">HBM</text>
+  <text x="280" y="88" font-size="10" text-anchor="middle" fill="#1b5e20">环、cachedWptr、committedWptr</text>
+  <rect x="385" y="50" width="170" height="46" rx="6" fill="#e3f2fd" stroke="#1565c0"/>
+  <text x="470" y="70" font-size="13" font-weight="bold" text-anchor="middle" fill="#0d47a1">主机内存</text>
+  <text x="470" y="88" font-size="11" text-anchor="middle" fill="#0d47a1">wptr · rptr（影子）</text>
+  <rect x="565" y="50" width="170" height="46" rx="6" fill="#fff3e0" stroke="#ef6c00"/>
+  <text x="650" y="70" font-size="13" font-weight="bold" text-anchor="middle" fill="#e65100">门铃（MMIO）</text>
+  <text x="650" y="88" font-size="11" text-anchor="middle" fill="#bf360c">这条队列专属的 8 B</text>
+  <rect x="765" y="50" width="170" height="46" rx="6" fill="#f3e5f5" stroke="#6a1b9a"/>
+  <text x="850" y="70" font-size="13" font-weight="bold" text-anchor="middle" fill="#4a148c">SDMA 引擎</text>
+  <text x="850" y="88" font-size="11" text-anchor="middle" fill="#4a148c">队列所在槽的寄存器</text>
+
+  <!-- lifelines -->
+  <g stroke="#bdbdbd" stroke-dasharray="4,4">
+    <line x1="90" y1="96" x2="90" y2="560"/>
+    <line x1="280" y1="96" x2="280" y2="560"/>
+    <line x1="470" y1="96" x2="470" y2="560"/>
+    <line x1="650" y1="96" x2="650" y2="560"/>
+    <line x1="850" y1="96" x2="850" y2="560"/>
+  </g>
+
+  <!-- 1 reserve -->
+  <line x1="90" y1="135" x2="277" y2="135" stroke="#2e7d32" stroke-width="1.8" marker-end="url(#ag)"/>
+  <text x="100" y="128" class="h" fill="#1b5e20">① CAS cachedWptr：4096 → 4124（预留 28 字节）</text>
+  <!-- 2 place -->
+  <line x1="90" y1="185" x2="277" y2="185" stroke="#2e7d32" stroke-width="1.8" marker-end="url(#ag)"/>
+  <text x="100" y="178" class="h" fill="#1b5e20">② 在环的 4096 处写 7 个 dword（COPY_LINEAR 包）</text>
+  <text x="292" y="203" font-size="11" class="h" fill="#757575">此时引擎看不到它：wptr 和门铃还停在 4096</text>
+  <!-- 3 wait commit -->
+  <line x1="90" y1="240" x2="277" y2="240" stroke="#2e7d32" stroke-width="1.6" stroke-dasharray="6,3" marker-end="url(#ag)"/>
+  <text x="100" y="233" class="h" fill="#1b5e20">③ 读 committedWptr，等到它等于 4096（排在前面的都已提交）</text>
+  <!-- 4 wptr -->
+  <line x1="90" y1="290" x2="467" y2="290" stroke="#1565c0" stroke-width="1.8" marker-end="url(#ab)"/>
+  <text x="100" y="283" class="h" fill="#0d47a1">④ s_waitcnt 后写 wptr = 4124（经 PCIe 写主机内存）</text>
+  <!-- 5 doorbell -->
+  <line x1="90" y1="340" x2="647" y2="340" stroke="#ef6c00" stroke-width="1.8" marker-end="url(#ao)"/>
+  <text x="100" y="333" class="h" fill="#e65100">⑤ s_waitcnt 后写门铃 = 4124</text>
+  <!-- doorbell to engine -->
+  <line x1="650" y1="365" x2="847" y2="365" stroke="#ef6c00" stroke-width="1.6" stroke-dasharray="6,3" marker-end="url(#ao)"/>
+  <text x="660" y="358" class="h" fill="#e65100">按门铃地址找到槽：RB_WPTR = 4124</text>
+  <!-- 6 committed -->
+  <line x1="90" y1="400" x2="277" y2="400" stroke="#2e7d32" stroke-width="1.8" marker-end="url(#ag)"/>
+  <text x="100" y="393" class="h" fill="#1b5e20">⑥ s_waitcnt 后写 committedWptr = 4124，放行下一个提交者</text>
+  <!-- engine fetch -->
+  <line x1="850" y1="455" x2="283" y2="455" stroke="#6a1b9a" stroke-width="1.8" marker-end="url(#ap)"/>
+  <text x="300" y="448" class="h" fill="#4a148c">引擎取 [4096, 4124) 的包，执行 1 MiB 拷贝</text>
+  <!-- rptr writeback -->
+  <line x1="850" y1="510" x2="473" y2="510" stroke="#6a1b9a" stroke-width="1.8" marker-end="url(#ap)"/>
+  <text x="490" y="503" class="h" fill="#4a148c">回写 rptr = 4124（定时写回）</text>
+
+  <!-- notes -->
+  <rect x="20" y="575" width="920" height="58" rx="6" fill="#fffde7" stroke="#fbc02d"/>
+  <text x="34" y="598" fill="#5d4037">要点：③ 保证按预留顺序提交，否则后来者敲门铃时，引擎会执行别人还没写完的包。</text>
+  <text x="34" y="620" fill="#5d4037">④ 必须在 ⑤ 之前：队列被换下再装回时，引擎从内存里的 wptr 恢复写指针（见图 4）。</text>
+</svg>

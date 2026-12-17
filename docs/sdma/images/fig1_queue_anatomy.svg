@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="610" viewBox="0 0 960 610" font-family="'Segoe UI','Microsoft YaHei','PingFang SC','Noto Sans CJK SC',sans-serif" font-size="12">
+  <defs>
+    <marker id="ag" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2e7d32"/></marker>
+    <marker id="ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1565c0"/></marker>
+    <marker id="ao" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#ef6c00"/></marker>
+    <marker id="ap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6a1b9a"/></marker>
+    <marker id="ak" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#546e7a"/></marker>
+  </defs>
+  <style>.h{paint-order:stroke;stroke:#fff;stroke-width:4px;stroke-linejoin:round}</style>
+  <rect width="960" height="610" fill="#fff"/>
+  <text x="20" y="30" font-size="18" font-weight="bold" fill="#212121">图 1　一条 SDMA 队列的组成与所在位置</text>
+
+  <!-- GPU -->
+  <rect x="20" y="50" width="590" height="520" rx="10" fill="#fafafa" stroke="#9e9e9e"/>
+  <text x="330" y="74" font-size="14" font-weight="bold" fill="#424242">一块 CDNA3 GPU（以 MI300X 为例）</text>
+
+  <!-- kernel -->
+  <rect x="40" y="90" width="230" height="70" rx="6" fill="#eceff1" stroke="#455a64"/>
+  <text x="155" y="119" font-size="14" font-weight="bold" text-anchor="middle" fill="#263238">XCD 上的 kernel</text>
+  <text x="155" y="143" text-anchor="middle" fill="#37474f">由一个 lane 负责提交</text>
+
+  <!-- HBM -->
+  <rect x="40" y="230" width="230" height="220" rx="6" fill="#e8f5e9" stroke="#2e7d32"/>
+  <text x="52" y="252" font-size="13" font-weight="bold" fill="#1b5e20">HBM（uncached）</text>
+  <rect x="55" y="265" width="200" height="70" rx="4" fill="#fff" stroke="#2e7d32"/>
+  <text x="155" y="293" font-size="13" font-weight="bold" text-anchor="middle" fill="#1b5e20">环形缓冲 256 KiB</text>
+  <text x="155" y="317" font-size="11" text-anchor="middle" fill="#33691e">COPY / ATOMIC / POLL 等命令包</text>
+  <rect x="55" y="350" width="200" height="65" rx="4" fill="#fff" stroke="#2e7d32"/>
+  <text x="155" y="377" text-anchor="middle" fill="#1b5e20">cachedWptr：预留到哪</text>
+  <text x="155" y="401" text-anchor="middle" fill="#1b5e20">committedWptr：提交到哪</text>
+  <text x="155" y="438" font-size="11" text-anchor="middle" fill="#33691e">（这两个是 mori 的软件指针）</text>
+
+  <!-- doorbell -->
+  <rect x="330" y="90" width="260" height="70" rx="6" fill="#fff3e0" stroke="#ef6c00"/>
+  <text x="460" y="119" font-size="14" font-weight="bold" text-anchor="middle" fill="#e65100">门铃页（MMIO）</text>
+  <text x="460" y="143" text-anchor="middle" fill="#bf360c">每条队列一个 8 B 门铃</text>
+
+  <!-- SDMA engine -->
+  <rect x="330" y="230" width="260" height="320" rx="6" fill="#f3e5f5" stroke="#6a1b9a"/>
+  <text x="342" y="252" font-size="13" font-weight="bold" fill="#4a148c">SDMA 引擎（整卡 16 个）</text>
+  <rect x="345" y="265" width="230" height="80" rx="4" fill="#fff" stroke="#6a1b9a"/>
+  <text x="460" y="287" font-size="13" font-weight="bold" text-anchor="middle" fill="#4a148c">队列槽 RLC0</text>
+  <text x="460" y="309" font-size="11" text-anchor="middle" fill="#4a148c">RB_BASE · RB_RPTR · RB_WPTR</text>
+  <text x="460" y="330" font-size="11" text-anchor="middle" fill="#4a148c">DOORBELL_OFFSET（门铃号）</text>
+  <rect x="345" y="355" width="230" height="40" rx="4" fill="#fff" stroke="#6a1b9a"/>
+  <text x="460" y="380" text-anchor="middle" fill="#4a148c">队列槽 RLC1</text>
+  <text x="460" y="414" font-size="14" text-anchor="middle" fill="#6a1b9a">⋮</text>
+  <rect x="345" y="425" width="230" height="40" rx="4" fill="#fff" stroke="#6a1b9a"/>
+  <text x="460" y="450" text-anchor="middle" fill="#4a148c">队列槽 RLC7</text>
+  <text x="460" y="492" font-size="11" text-anchor="middle" fill="#4a148c">gfx942：每个引擎 8 个用户队列槽</text>
+  <text x="460" y="512" font-size="11" text-anchor="middle" fill="#4a148c">每条队列内的包按顺序执行</text>
+  <text x="460" y="532" font-size="11" text-anchor="middle" fill="#4a148c">同一引擎上的队列共享它的带宽</text>
+
+  <!-- host memory -->
+  <rect x="640" y="90" width="300" height="250" rx="6" fill="#e3f2fd" stroke="#1565c0"/>
+  <text x="652" y="112" font-size="13" font-weight="bold" fill="#0d47a1">主机内存（GTT，锁页，uncached）</text>
+  <text x="652" y="132" font-size="11" fill="#0d47a1">已映射进 GPU 地址空间，CPU 与 GPU 用同一地址</text>
+  <rect x="660" y="150" width="260" height="50" rx="4" fill="#fff" stroke="#1565c0"/>
+  <text x="790" y="171" font-size="13" font-weight="bold" text-anchor="middle" fill="#0d47a1">wptr（影子）</text>
+  <text x="790" y="191" font-size="11" text-anchor="middle" fill="#0d47a1">生产者写；装载队列时被读回</text>
+  <rect x="660" y="215" width="260" height="50" rx="4" fill="#fff" stroke="#1565c0"/>
+  <text x="790" y="236" font-size="13" font-weight="bold" text-anchor="middle" fill="#0d47a1">rptr（影子）</text>
+  <text x="790" y="256" font-size="11" text-anchor="middle" fill="#0d47a1">引擎回写；生产者读来算剩余空间</text>
+  <rect x="660" y="280" width="260" height="50" rx="4" fill="#fff" stroke="#1565c0"/>
+  <text x="790" y="301" font-size="13" font-weight="bold" text-anchor="middle" fill="#0d47a1">MQD（队列描述符，KFD 维护）</text>
+  <text x="790" y="321" font-size="11" text-anchor="middle" fill="#0d47a1">环地址与大小、rptr、门铃号等</text>
+
+  <!-- KFD -->
+  <rect x="640" y="400" width="300" height="80" rx="6" fill="#eceff1" stroke="#455a64"/>
+  <text x="790" y="430" font-size="13" font-weight="bold" text-anchor="middle" fill="#263238">CPU 上的 KFD 驱动 / 调度固件</text>
+  <text x="790" y="454" font-size="11" text-anchor="middle" fill="#37474f">建队列、写 MQD、装载或换下队列</text>
+
+  <!-- 1 write packet -->
+  <line x1="225" y1="160" x2="225" y2="262" stroke="#2e7d32" stroke-width="2" marker-end="url(#ag)"/>
+  <text x="217" y="205" text-anchor="end" class="h" fill="#1b5e20">① 写包</text>
+  <!-- 2 write wptr -->
+  <polyline points="255,90 255,42 625,42 625,175 657,175" fill="none" stroke="#1565c0" stroke-width="2" marker-end="url(#ab)"/>
+  <text x="430" y="36" fill="#0d47a1">② 写 wptr（经 PCIe 写主机内存）</text>
+  <!-- 3 ring doorbell -->
+  <line x1="270" y1="125" x2="327" y2="125" stroke="#ef6c00" stroke-width="2" marker-end="url(#ao)"/>
+  <text x="273" y="117" font-size="11" fill="#e65100">③ 敲门铃</text>
+  <!-- 4 doorbell to slot -->
+  <line x1="560" y1="160" x2="560" y2="262" stroke="#ef6c00" stroke-width="2" marker-end="url(#ao)"/>
+  <text x="552" y="200" text-anchor="end" class="h" fill="#e65100">④ 新值写进匹配槽的 RB_WPTR</text>
+  <!-- 5 fetch -->
+  <line x1="330" y1="300" x2="258" y2="300" stroke="#6a1b9a" stroke-width="2" marker-end="url(#ap)"/>
+  <text x="277" y="318" font-size="11" fill="#4a148c">⑤ 取包</text>
+  <!-- 6 rptr writeback -->
+  <line x1="590" y1="240" x2="657" y2="240" stroke="#6a1b9a" stroke-width="2" marker-end="url(#ap)"/>
+  <text x="595" y="233" font-size="11" fill="#4a148c">⑥ 回写</text>
+  <!-- KFD -->
+  <line x1="640" y1="440" x2="593" y2="440" stroke="#546e7a" stroke-width="1.6" stroke-dasharray="5,4" marker-end="url(#ak)"/>
+  <text x="594" y="432" font-size="10" fill="#37474f">装载/换下</text>
+  <line x1="790" y1="400" x2="790" y2="333" stroke="#546e7a" stroke-width="1.6" stroke-dasharray="5,4" marker-end="url(#ak)"/>
+  <text x="798" y="372" font-size="11" fill="#37474f">写 MQD</text>
+
+  <text x="20" y="597" fill="#616161">颜色：绿 = HBM　蓝 = 主机内存　橙 = MMIO 门铃　紫 = 引擎内的寄存器。①–④ 是一次提交，⑤⑥ 是引擎执行。</text>
+</svg>

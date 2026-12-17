@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="440" viewBox="0 0 960 440" font-family="'Segoe UI','Microsoft YaHei','PingFang SC','Noto Sans CJK SC',sans-serif" font-size="12">
+  <defs>
+    <marker id="ao" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#ef6c00"/></marker>
+    <marker id="ap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6a1b9a"/></marker>
+  </defs>
+  <rect width="960" height="440" fill="#fff"/>
+  <text x="20" y="30" font-size="18" font-weight="bold" fill="#212121">图 5　门铃按地址两级路由：先到引擎，再到队列槽</text>
+
+  <!-- kernel -->
+  <rect x="20" y="150" width="190" height="100" rx="6" fill="#eceff1" stroke="#455a64"/>
+  <text x="115" y="178" font-size="13" font-weight="bold" text-anchor="middle" fill="#263238">kernel 写门铃</text>
+  <text x="115" y="202" text-anchor="middle" fill="#37474f">地址：门铃页 + 0xC68</text>
+  <text x="115" y="224" text-anchor="middle" fill="#37474f">值：4152（新 wptr）</text>
+  <line x1="210" y1="200" x2="247" y2="200" stroke="#ef6c00" stroke-width="2" marker-end="url(#ao)"/>
+
+  <!-- BIF -->
+  <rect x="250" y="80" width="280" height="240" rx="6" fill="#fff3e0" stroke="#ef6c00"/>
+  <text x="390" y="106" font-size="14" font-weight="bold" text-anchor="middle" fill="#e65100">① 总线接口 BIF</text>
+  <text x="390" y="126" font-size="11" text-anchor="middle" fill="#bf360c">按地址低 12 位选引擎</text>
+  <rect x="265" y="145" width="250" height="34" rx="4" fill="#fff" stroke="#ffb74d"/>
+  <text x="390" y="167" text-anchor="middle" fill="#424242">引擎 13：0xC10 – 0xC5F</text>
+  <rect x="265" y="186" width="250" height="34" rx="4" fill="#ffe0b2" stroke="#ef6c00" stroke-width="2"/>
+  <text x="390" y="208" font-weight="bold" text-anchor="middle" fill="#e65100">引擎 14：0xC60 – 0xCAF　← 0xC68</text>
+  <rect x="265" y="227" width="250" height="34" rx="4" fill="#fff" stroke="#ffb74d"/>
+  <text x="390" y="249" text-anchor="middle" fill="#424242">引擎 15：0xCB0 – 0xCFF</text>
+  <text x="390" y="295" font-size="11" text-anchor="middle" fill="#bf360c">引擎 g 的门铃区起点 = 0x800 + 0x50·g</text>
+  <line x1="515" y1="203" x2="567" y2="203" stroke="#6a1b9a" stroke-width="2" marker-end="url(#ap)"/>
+
+  <!-- engine 14 -->
+  <rect x="570" y="60" width="370" height="290" rx="6" fill="#f3e5f5" stroke="#6a1b9a"/>
+  <text x="755" y="86" font-size="14" font-weight="bold" text-anchor="middle" fill="#4a148c">② 引擎 14：逐个比较槽的 DOORBELL_OFFSET</text>
+  <rect x="585" y="100" width="340" height="62" rx="4" fill="#fff" stroke="#6a1b9a"/>
+  <text x="600" y="124" font-weight="bold" fill="#4a148c">RLC0　DOORBELL_OFFSET = 0x0C60</text>
+  <text x="600" y="146" font-size="11" fill="#616161">通道 0 的队列（qid 0，门铃页前半）</text>
+  <text x="905" y="138" font-size="20" text-anchor="middle" fill="#c62828">✗</text>
+  <rect x="585" y="170" width="340" height="62" rx="4" fill="#fff" stroke="#6a1b9a"/>
+  <text x="600" y="194" font-weight="bold" fill="#4a148c">RLC1　DOORBELL_OFFSET = 0x1C60</text>
+  <text x="600" y="216" font-size="11" fill="#616161">通道 2 的队列（qid 1，门铃页后半）</text>
+  <text x="905" y="208" font-size="20" text-anchor="middle" fill="#c62828">✗</text>
+  <rect x="585" y="240" width="340" height="96" rx="4" fill="#e8f5e9" stroke="#2e7d32" stroke-width="2"/>
+  <text x="600" y="264" font-weight="bold" fill="#1b5e20">RLC2　DOORBELL_OFFSET = 0x0C68</text>
+  <text x="600" y="286" font-size="11" fill="#1b5e20">通道 4 的队列（qid 2）</text>
+  <text x="600" y="314" font-weight="bold" fill="#1b5e20">RB_WPTR = 4152 → 去通道 4 的环取包</text>
+  <text x="905" y="290" font-size="20" text-anchor="middle" fill="#2e7d32">✓</text>
+
+  <!-- notes -->
+  <text x="20" y="384" fill="#212121">门铃号 = engine_base + (qid &amp; 1)·512 + (qid &gt;&gt; 1)，每个门铃 8 B；512 × 8 B = 0x1000，所以 qid 为奇数的队列落在门铃页后半。</text>
+  <text x="20" y="406" fill="#212121">0xC60 和 0x1C60 低 12 位相同，BIF 都送到引擎 14；完整地址不同，所以只有 RLC1 匹配 0x1C60。</text>
+  <text x="20" y="428" font-size="11" fill="#757575">图中地址都写成门铃页内的字节偏移；寄存器里实际存的是加上本进程门铃页基址后的完整偏移。</text>
+</svg>

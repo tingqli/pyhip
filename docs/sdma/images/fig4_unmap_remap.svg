@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="550" viewBox="0 0 960 550" font-family="'Segoe UI','Microsoft YaHei','PingFang SC','Noto Sans CJK SC',sans-serif" font-size="12">
+  <defs>
+    <marker id="ag" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2e7d32"/></marker>
+  </defs>
+  <rect width="960" height="550" fill="#fff"/>
+  <text x="20" y="30" font-size="18" font-weight="bold" fill="#212121">图 4　队列被换下再装回：为什么必须先写内存里的 wptr</text>
+
+  <!-- header -->
+  <g text-anchor="middle">
+    <rect x="200" y="48" width="146" height="46" rx="4" fill="#eceff1"/>
+    <text x="273" y="67" font-weight="bold">t0</text><text x="273" y="85">队列在引擎上</text>
+    <rect x="350" y="48" width="146" height="46" rx="4" fill="#eceff1"/>
+    <text x="423" y="67" font-weight="bold">t1</text><text x="423" y="85">KFD 换下队列</text>
+    <rect x="500" y="48" width="146" height="46" rx="4" fill="#eceff1"/>
+    <text x="573" y="67" font-weight="bold">t2</text><text x="573" y="85">kernel 提交一个包</text>
+    <rect x="650" y="48" width="146" height="46" rx="4" fill="#eceff1"/>
+    <text x="723" y="67" font-weight="bold">t3</text><text x="723" y="85">KFD 装回队列</text>
+    <rect x="800" y="48" width="146" height="46" rx="4" fill="#eceff1"/>
+    <text x="873" y="67" font-weight="bold">t4</text><text x="873" y="85">引擎执行</text>
+  </g>
+
+  <!-- row labels -->
+  <g fill="#f5f5f5" stroke="#e0e0e0">
+    <rect x="20" y="100" width="174" height="62" rx="4"/>
+    <rect x="20" y="168" width="174" height="62" rx="4"/>
+    <rect x="20" y="236" width="174" height="62" rx="4"/>
+    <rect x="20" y="304" width="174" height="62" rx="4"/>
+    <rect x="20" y="372" width="174" height="62" rx="4"/>
+  </g>
+  <text x="32" y="126" font-size="13" font-weight="bold" fill="#4a148c">队列槽</text>
+  <text x="32" y="146" font-size="11" fill="#616161">（引擎内的 RLC）</text>
+  <text x="32" y="194" font-size="13" font-weight="bold" fill="#4a148c">RB_WPTR</text>
+  <text x="32" y="214" font-size="11" fill="#616161">（引擎寄存器）</text>
+  <text x="32" y="262" font-size="13" font-weight="bold" fill="#0d47a1">内存里的 wptr</text>
+  <text x="32" y="282" font-size="11" fill="#616161">（主机内存，影子）</text>
+  <text x="32" y="340" font-size="13" font-weight="bold" fill="#e65100">门铃写入</text>
+  <text x="32" y="408" font-size="13" font-weight="bold" fill="#1b5e20">引擎</text>
+
+  <!-- row 1: slot -->
+  <g text-anchor="middle">
+    <rect x="200" y="100" width="146" height="62" rx="4" fill="#e1bee7"/>
+    <text x="273" y="126" fill="#4a148c">在引擎上</text><text x="273" y="146" font-size="11" fill="#4a148c">门铃响应：开</text>
+    <rect x="350" y="100" width="146" height="62" rx="4" fill="#eeeeee"/>
+    <text x="423" y="126" fill="#424242">换下：rptr 存进 MQD</text><text x="423" y="146" font-size="11" fill="#424242">门铃响应：关</text>
+    <rect x="500" y="100" width="146" height="62" rx="4" fill="#eeeeee"/>
+    <text x="573" y="126" fill="#424242">不在引擎上</text><text x="573" y="146" font-size="11" fill="#424242">门铃响应：关</text>
+    <rect x="650" y="100" width="146" height="62" rx="4" fill="#e1bee7"/>
+    <text x="723" y="126" fill="#4a148c">装回：rptr 取自 MQD</text><text x="723" y="146" font-size="11" fill="#4a148c">门铃响应：开</text>
+    <rect x="800" y="100" width="146" height="62" rx="4" fill="#e1bee7"/>
+    <text x="873" y="137" fill="#4a148c">在引擎上</text>
+  </g>
+
+  <!-- row 2: RB_WPTR -->
+  <g text-anchor="middle">
+    <rect x="200" y="168" width="146" height="62" rx="4" fill="#f3e5f5"/>
+    <text x="273" y="205" font-size="14" fill="#4a148c">4124</text>
+    <rect x="350" y="168" width="146" height="62" rx="4" fill="#eeeeee"/>
+    <text x="423" y="205" fill="#c62828">被丢弃（不保存）</text>
+    <rect x="500" y="168" width="146" height="62" rx="4" fill="#eeeeee"/>
+    <text x="573" y="205" fill="#9e9e9e">—</text>
+    <rect x="650" y="168" width="146" height="62" rx="4" fill="#c8e6c9" stroke="#2e7d32"/>
+    <text x="723" y="194" font-size="14" font-weight="bold" fill="#1b5e20">4152</text><text x="723" y="216" font-size="11" fill="#1b5e20">从内存 wptr 读回</text>
+    <rect x="800" y="168" width="146" height="62" rx="4" fill="#f3e5f5"/>
+    <text x="873" y="205" font-size="14" fill="#4a148c">4152</text>
+  </g>
+
+  <!-- row 3: memory wptr -->
+  <g text-anchor="middle">
+    <rect x="200" y="236" width="146" height="62" rx="4" fill="#e3f2fd"/>
+    <text x="273" y="273" font-size="14" fill="#0d47a1">4124</text>
+    <rect x="350" y="236" width="146" height="62" rx="4" fill="#e3f2fd"/>
+    <text x="423" y="273" font-size="14" fill="#0d47a1">4124</text>
+    <rect x="500" y="236" width="146" height="62" rx="4" fill="#bbdefb" stroke="#1565c0"/>
+    <text x="573" y="262" font-size="14" font-weight="bold" fill="#0d47a1">4152</text><text x="573" y="284" font-size="11" fill="#0d47a1">kernel 先写它</text>
+    <rect x="650" y="236" width="146" height="62" rx="4" fill="#e3f2fd"/>
+    <text x="723" y="273" font-size="14" fill="#0d47a1">4152</text>
+    <rect x="800" y="236" width="146" height="62" rx="4" fill="#e3f2fd"/>
+    <text x="873" y="273" font-size="14" fill="#0d47a1">4152</text>
+  </g>
+  <line x1="786" y1="268" x2="786" y2="206" stroke="#2e7d32" stroke-width="2" marker-end="url(#ag)"/>
+
+  <!-- row 4: doorbell -->
+  <g text-anchor="middle">
+    <rect x="200" y="304" width="146" height="62" rx="4" fill="#fafafa"/>
+    <text x="273" y="341" fill="#9e9e9e">—</text>
+    <rect x="350" y="304" width="146" height="62" rx="4" fill="#fafafa"/>
+    <text x="423" y="341" fill="#9e9e9e">—</text>
+    <rect x="500" y="304" width="146" height="62" rx="4" fill="#ffe0b2" stroke="#ef6c00"/>
+    <text x="573" y="330" font-weight="bold" fill="#e65100">写入 4152</text><text x="573" y="352" font-size="11" fill="#bf360c">没有槽响应，这次无效</text>
+    <rect x="650" y="304" width="146" height="62" rx="4" fill="#fafafa"/>
+    <text x="723" y="341" fill="#9e9e9e">—</text>
+    <rect x="800" y="304" width="146" height="62" rx="4" fill="#fafafa"/>
+    <text x="873" y="341" fill="#9e9e9e">—</text>
+  </g>
+
+  <!-- row 5: engine -->
+  <g text-anchor="middle">
+    <rect x="200" y="372" width="146" height="62" rx="4" fill="#fafafa"/>
+    <text x="273" y="409" fill="#616161">空闲</text>
+    <rect x="350" y="372" width="146" height="62" rx="4" fill="#fafafa"/>
+    <text x="423" y="409" fill="#9e9e9e">—</text>
+    <rect x="500" y="372" width="146" height="62" rx="4" fill="#fafafa"/>
+    <text x="573" y="409" fill="#9e9e9e">—</text>
+    <rect x="650" y="372" width="146" height="62" rx="4" fill="#fafafa"/>
+    <text x="723" y="409" fill="#9e9e9e">—</text>
+    <rect x="800" y="372" width="146" height="62" rx="4" fill="#c8e6c9" stroke="#2e7d32"/>
+    <text x="873" y="398" font-weight="bold" fill="#1b5e20">执行 [4124, 4152)</text><text x="873" y="420" font-size="11" fill="#1b5e20">包没有丢</text>
+  </g>
+
+  <!-- notes -->
+  <rect x="20" y="450" width="926" height="58" rx="6" fill="#ffebee" stroke="#e57373"/>
+  <text x="34" y="473" fill="#b71c1c">反例：如果 t2 只写了门铃、没写内存 wptr，t3 读回的是 4124，引擎认为队列为空，这个包会一直挂着，直到下一次有人提交。</text>
+  <text x="34" y="495" fill="#b71c1c">所以必须先写内存里的 wptr，再敲门铃；ROCr 从 CPU 提交时也是这个顺序。</text>
+  <text x="20" y="532" font-size="11" fill="#616161">SDMA 队列不做超额分配，只有 KFD 需要暂停队列时才会换下（显存驱逐或迁移、挂起恢复、GPU 复位、调试器、更新运行列表），这对 kernel 完全透明。</text>
+</svg>
