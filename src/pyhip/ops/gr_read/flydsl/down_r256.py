@@ -24,6 +24,10 @@ def _make_partial(configuration, chunk_rows):
     if atom_size == 32:
         BM = 64
     BM = 64 if chunk_rows >= 129 else BM
+    # Keep numerical M80 in one physical tile instead of two masked M64 tiles.
+    # Split-K, token-tile rotation and BF16 rounding boundaries stay unchanged.
+    if chunk_rows >= 129 and mt == 80:
+        BM = 80
     K, R, BN, BK, THREADS = 8192, 256, 128 if chunk_rows >= 129 else 64, du, 256
     n_splits = R // BN
     subtiles = (mt + BM - 1) // BM

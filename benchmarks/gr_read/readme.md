@@ -15,13 +15,13 @@ Qwen4 prefill 的生产矩阵计算使用 **BF16 MFMA / FP32 split-K**。Down �
 
 两种形状的 prefill 都以原 Qwen3.8 `reference_bf16` 验收，P/Y 容差为 `rtol=0.015625, atol=2e-5` / `rtol=0.01, atol=0.005`。Decode 保留原 FP64 reference 和原容差。独立 FP64 prefill oracle 与额外舍入边界探针保留作诊断，不替换原验收标准，也不要求 P 与 FP64 oracle 逐位一致。原标准下的超差仍须修复。权重 N16/K32 preshuffle 和 Up H64 交错布局保持不变。
 
-Down 使用四个 wave；T≤128 按原数值分组选择 M16/M32/M64、N64，较大尺寸使用 M64/N128。K64/K128/K256 来自数值分段配置；物理 tile 在数值 tile 边界内截断，不改变累加顺序。Up 在 T≤128 使用 M32/H64，T129–256 使用 M64/H64；T≥257 使用 M256 的权重双缓冲流水线，N 分片按 T≤512/1024/2048/更大选择 32/16/8/4。
+Down 使用四个 wave；T≤128 按原数值分组选择 M16/M32/M64、N64。较大分组使用 N128：数值 M80 直接使用物理 M80，其余使用 M64。这样避免把一个 M80 拆为两个带掩码的 M64；每个完整 1024 行组的物理行覆盖从 26×64 减为 13×80。K64/K128/K256 来自数值分段配置；物理 tile 在数值 tile 边界内截断，不改变累加顺序。Up 在 T≤128 使用 M32/H64，T129–256 使用 M64/H64；T≥257 使用 M256 的权重双缓冲流水线，N 分片按 T≤512/1024/2048/更大选择 32/16/8/4。
 
 每次调用分配独立 FP32 `down_workspace`，保存 split-K partials。全部有效元素每次覆盖，不需要清零。工作区长度由 `config_r256.workspace_elements(T)` 计算，不能使用旧校正队列的长度公式。`run_down()` 包含 producer 和归约/SiLU；同时存在完整分组及尾组时，两组分别提交。公共接口、BF16 P 形状及权重 packing 保持不变。
 
 历史 FP64 MFMA 路径、高半字 LDS 转换、寄存器/预取优化及本次新路径的实验和负结果保存在 [优化记录](optimization_notes.md)。
 
-跨形状/平台迁移的方法、失败路径和验证流程见 [优化与迁移经验](optimization_playbook.md)；本轮完整 21 档结果、环境及已测源码哈希见 [结果摘要](results/qwen4_prefill_20261217.json)。
+跨形状/平台迁移的方法、失败路径和验证流程见 [优化与迁移经验](optimization_playbook.md)。最新的 SP2/MTP4 重点档位分析和 M80 优化见 [rocprof 记录](rocprof_optimization_20261217.md)：21 个默认 prefill 档位对原始 SGLang `torch.compile` 的速度比为 **1.537–2.372×**，完整结果、协议与源码哈希见 [最新摘要](results/qwen4_rocprof_20261217.json)。首轮 prefill 优化的结果继续保留在 [历史摘要](results/qwen4_prefill_20261217.json)。
 
 
 

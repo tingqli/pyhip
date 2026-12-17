@@ -509,3 +509,17 @@ SiLU 使用 FP32 exp/div，修复近似倒数在 D=23.75 附近的 BF16 舍入�
 ```bash
 python3 /app/pyhip/tests/ops/gr_read/test_gr_read.py --gpu 5 --shape qwen4
 ```
+
+## 2026-12-17：重点档位 rocprof 与 M80 物理 tile
+
+按 chunk prefill 16384 / SP2、decode 并发 32 / MTP4，重点测量 T32/T128 Graph 和 T128–8192 eager，并回归全部 21 个默认 prefill 档位。最终目标仍为原始 SGLang `torch.compile` 完整 Total，保持原 reference、容差、权重布局和计时协议。
+
+只合入 M80 Down：数值 M80 不再拆成两个带掩码的 M64，每个完整 1024 行组的物理行覆盖从 26×64 降为 13×80，K 顺序和 split-K 不变。rocprof 显示资源约束反而从 2 降为 1 wave/SIMD，L2 hit rate 从 71.1% 降为 52.8%，但重复读取与无效计算减少后，完整调用更快。这说明不能把 occupancy 或 cache hit rate 单独当作优化目标。
+
+最终在 GPU5、原协议下，**21/21 个 prefill 档位快于 SGLang，1.537–2.372×，几何平均 1.866×**。重点 T1024/2048/4096/8192 的 Total 分别为 70.940/119.700/219.641/424.082 µs，对 SGLang 为 2.199/2.372/1.788/1.756×。T32/T128 Graph 分别为 13.512/24.261 µs，对同轮同卡 SGLang 为 1.765/2.028×；本轮没有合入 decode/verify 改动。
+
+减少 Up barrier、提前加载/预取、MFMA32、加宽 Down、buffer-load 归约等候选没有稳定的完整 Total 收益，未合入。Up 的 barrier 参与流水线协调，直接删减会回退；T8192 的简化同步候选为 552.023 µs，旧版为 495.142 µs。
+
+最终源码的官方双卡精度入口完整通过：284 项 pytest、13 项既有 FP64 诊断 skipped、两种 shape 的完整矩阵及 50,688 次 Graph replay、810 项 BF16/FP8 checkpoint 检查。额外等价候选完成 2,268 项真实权重边界/变化输入检查；新增 14 项 M80 分段边界和 Graph 工作区回归。没有修改验收标准。
+
+完整的前后 ATT/PMC、资源解释、负结果和可迁移经验见 [rocprof 优化记录](rocprof_optimization_20261217.md)；所有正式结果、候选计时及源码/原始报告哈希见 [可迁移 JSON 摘要](results/qwen4_rocprof_20261217.json)。原始材料保存于 `/app/ai-framework-labs-private/hyperconnection/qwen4/focus_rocprof_20261217`。

@@ -123,8 +123,8 @@ HIP_VISIBLE_DEVICES=7 PYTHONPATH=src python3 -m pytest -q -ra \
 
 直接 RNE 和 SiLU helper 自身的穷举检查、真实 checkpoint 已知超差点、K 首尾地址、storage offset、Graph/guard、跨设备/stream 检查继续运行。数值回归以原 reference 和原容差检查；同一实现重放和 public/stage 一致性仍逐位检查。
 
-Qwen4 Down 现使用 BF16 MFMA / FP32 短段累加与 TwoSum 补偿，并对不确定 BF16 舍入结果进行选择性校正。生产路径不使用 FP64 MFMA；最终合并、舍入区间判断、极端 SiLU 和极少数校正仍可使用标量 FP64。P/Y 仍是 BF16，preshuffle 布局不变。原 P/Y 容差分别为 `rtol=0.015625, atol=2e-5` 和 `rtol=0.01, atol=0.005`，没有放宽。Decode reference 和 Qwen3.8 验收路径保持原样。
+Qwen4 prefill Down 使用 BF16 MFMA / 有序 FP32 split-K，按原 Torch BF16 reference 的 1024 行分组保持 K 遍历和舍入边界；该路径已不再使用 TwoSum、校正队列或 FP64。P/Y 仍是 BF16，preshuffle 布局不变。原 P/Y 容差分别为 `rtol=0.015625, atol=2e-5` 和 `rtol=0.01, atol=0.005`，没有放宽。Decode reference 和 Qwen3.8 验收路径保持原样。
 
-正常范围的 SiLU 使用 FP32 exp/div，全部 65,536 种 BF16 编码继续与独立 FP64 oracle 比较。原直接 RNE、中点抵消、真实 checkpoint 超差点、K 首尾坐标、storage offset、Graph/guard、跨设备/stream 和变化 live-prefix 检查继续保留。旧高半字 LDS 转换 helper 移至 testing 支持模块，穷举回归仍保留，生产矩阵 kernel 不再引用它。
+独立 RNE/SiLU helper 的穷举检查继续覆盖全部 65,536 种 BF16 编码；这些数值 helper 的 FP64 oracle 不替换生产 prefill 的原 BF16 验收标准。中点抵消等额外 FP64 探针按上述诊断选项执行。真实 checkpoint 超差点、K 首尾坐标、storage offset、Graph/guard、跨设备/stream 和变化 live-prefix 检查继续保留。旧高半字 LDS 转换 helper 位于 testing 支持模块，穷举回归仍保留，生产矩阵 kernel 不再引用它。
 
-新增校正队列检查覆盖 Int32 guard、未清零重放、最大 64 项的单 wave 队列、满队列→零输入→满队列、BF16 subnormal 与 FP32 溢出抵消。T65–128 的公共入口另用全部 81 对真实权重逐档检查两个输入状态；benchmark 的 Down scope 包含主 Down 与校正两个 kernel。
+FP32 split-K 工作区检查覆盖 guard、NaN 污染及非零→零→非零输入重放。M80 物理 tile 优化新增 14 个分段边界和 Graph 工作区用例，包含完整 1024 行组＋129 行尾组的 T1153。benchmark 的 Down scope 包含 partial 生成与归约/SiLU；同时存在完整组和尾组时，两组分别执行。最新性能、真实权重验证和迁移经验见 [重点档位 rocprof 记录](../../../benchmarks/gr_read/rocprof_optimization_20261217.md)。

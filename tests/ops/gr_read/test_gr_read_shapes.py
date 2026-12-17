@@ -66,7 +66,10 @@ def test_qwen4_decode_rows(gpu, rows):
     assert torch.all(storage[:16] == 97) and torch.all(storage[-16:] == 97)
 
 
-@pytest.mark.parametrize('rows', (65, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1024, 2049, 4097, 65537))
+@pytest.mark.parametrize('rows', (
+    65, 127, 128, 129, 160, 161, 255, 256, 257, 511, 512, 513,
+    576, 577, 640, 641, 896, 897, 1024, 1153, 2049, 4097, 65537,
+))
 def test_qwen4_prefill_rows(gpu, rows):
     check_batch(rows, argparse.Namespace(seed=131, shape='qwen4', scope='all'))
 
@@ -207,7 +210,10 @@ def test_qwen4_small_prefill_runtime_rows(gpu, monkeypatch, sizes):
     assert len(host._compiled_calls) == 1
 
 
-@pytest.mark.parametrize('rows', (1, 8, 9, 16, 24, 32, 33, 48, 63, 64, 65, 80, 81, 127, 128, 129, 319, 320, 321, 513, 1023, 1024, 1025))
+@pytest.mark.parametrize('rows', (
+    1, 8, 9, 16, 24, 32, 33, 48, 63, 64, 65, 80, 81, 127, 128, 129,
+    160, 319, 320, 321, 513, 577, 640, 897, 1023, 1024, 1025, 1153,
+))
 def test_qwen4_graph_scratch_guards(gpu, rows, monkeypatch):
     x, wd, wu = make_decode_inputs(rows, 4950, QWEN4)
     pd, pu = prepare_weights(wd, wu)

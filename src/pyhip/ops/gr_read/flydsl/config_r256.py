@@ -67,6 +67,8 @@ def tile_config(rows):
     bm = 64 if mt % 64 == 0 else 32 if mt % 32 == 0 else 16
     if atom == 32 or chunk_rows >= 129:
         bm = 64
+    if chunk_rows >= 129 and mt == 80:
+        bm = 80
     return bm, 4, 2 if chunk_rows >= 129 else 4, depth
 
 
