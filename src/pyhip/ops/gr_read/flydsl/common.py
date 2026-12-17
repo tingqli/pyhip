@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: MIT
-"""Fixed dimensions, weight layouts, and batch dispatch rules for GRRead."""
+"""Weight layouts and shape-specific dispatch rules for GRRead."""
+
+from .shapes import QWEN38, QWEN4, shape_from_weights
 
 C, H, R = 4, 2560, 320
 K = C * H
@@ -75,8 +77,18 @@ def select_up_config(rows, compute_units):
     return 256, n_splits
 
 
-def select_prefill_config(rows, compute_units):
+def select_prefill_config(rows, compute_units, shape=QWEN38):
     """Return the complete, fixed prefill configuration used during preparation."""
+    validate_rows(rows)
+    if not isinstance(compute_units, int) or isinstance(compute_units, bool) or compute_units <= 0:
+        raise ValueError('compute_units must be a positive integer')
+    if shape == QWEN4:
+        from .config_r256 import tile_config, up_config
+        dm, dw, dn, dk = tile_config(rows)
+        um, un = up_config(rows)
+        return dm, dw, dn, dk, um, un, dk.bit_length() - 4
+    if shape != QWEN38:
+        raise ValueError('unsupported GR read shape')
     dm, dw, dn, dk = select_down_config(rows, compute_units)
     um, un = select_up_config(rows, compute_units)
     swizzle = (7 if rows <= 128 else 6) if compute_units == 80 and 33 <= rows <= 512 else 3
@@ -93,8 +105,10 @@ def prepare_weights(w_down, w_up):
     """Pack original BF16 matrices once; the result is shared by all T and both GR read backends."""
     import torch
 
-    if w_down.shape != (R, K) or w_up.shape != (K, R):
-        raise ValueError("expected W_down[320,10240] and W_up[10240,320]")
+    if not isinstance(w_down, torch.Tensor) or not isinstance(w_up, torch.Tensor):
+        raise ValueError('GR read weights must be tensors')
+    shape = shape_from_weights(w_down.shape, w_up.shape)
+    C, H, R, K = shape.c, shape.h, shape.r, shape.k
     if w_down.dtype != torch.bfloat16 or w_up.dtype != torch.bfloat16:
         raise ValueError("GR read weights must be BF16")
     if w_down.device != w_up.device:

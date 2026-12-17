@@ -65,6 +65,7 @@ def torch_compile_mix():
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--shape", choices=("qwen38", "qwen4"), default="qwen38")
     parser.add_argument("--phase", choices=("all", "decode", "prefill"), default="all")
     parser.add_argument("--scope", choices=(*SCOPES, "all"), default="all",
                         help="accuracy scope; a single scope implies --check-only")
@@ -116,7 +117,7 @@ def benchmarking():
 def benchmark_options(args):
     # Preserve the independent decode accuracy (2/303) and performance (100/707)
     # workloads. Other sampling options remain on the standalone benchmark CLI.
-    options = ["--phase", args.phase, "--gpu", str(args.gpu),
+    options = ["--shape", args.shape, "--phase", args.phase, "--gpu", str(args.gpu),
                "--decode-rows", *map(str, args.decode_rows),
                "--prefill-rows", *map(str, args.prefill_rows),
                "--prefill-seed", str(args.prefill_seed)]

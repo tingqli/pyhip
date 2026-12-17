@@ -8,6 +8,7 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr, rocdl
 
 from .common import K, R
+from .shapes import QWEN38, QWEN4, decode_split_k
 from .helpers import _sigmoid_down as _sigmoid, _weight_view
 
 BM, BK = 64, 64
@@ -16,7 +17,7 @@ GROUPS = K // BK // GROUP_STEPS
 
 
 @cache
-def make_down(*, n_splits=1, block_m=64, num_waves=4, block_k=64, swizzle_shift=3):
+def make_down(*, n_splits=1, block_m=64, num_waves=4, block_k=64, swizzle_shift=3, shape=QWEN38, rows_hint=None):
     """Build a complete-K Down with tunable M/N tiles, waves, BK and LDS swizzle.
 
     N1/N2/N4 retain their original M64/W4/BK64 configurations.
@@ -26,7 +27,15 @@ def make_down(*, n_splits=1, block_m=64, num_waves=4, block_k=64, swizzle_shift=
     The original FP32 accumulation -> BF16 -> FP32 SiLU -> BF16 order is preserved.
     Runtime rows bound all tail loads/stores; weight packing is unchanged.
     """
-    if n_splits not in (1, 2, 4, 5, 10, 20):
+    if shape == QWEN4:
+        if rows_hint is None:
+            raise ValueError('Qwen4 prefill requires its numerical row policy')
+        from .down_r256 import make_down_r256
+        return make_down_r256(rows_hint)
+    if shape != QWEN38:
+        raise ValueError('unsupported GR read shape')
+    K, R = shape.k, shape.r
+    if n_splits not in (1, 2, 4, 5, 10, 20) or R % n_splits:
         raise ValueError('unsupported N split')
     if block_m not in (16, 32, 64) or num_waves not in (1, 2, 4):
         raise ValueError('unsupported M/waves')
@@ -143,7 +152,7 @@ def make_down(*, n_splits=1, block_m=64, num_waves=4, block_k=64, swizzle_shift=
                                 c_fragment[None, channel_tile, token_tile])
             if const_expr(read_next):
                 fx.copy(copy_s, a_transfer_s, a_destinations[slot ^ 1])
-                if const_expr(n_splits in (1, 2)):
+                if const_expr(R == 320 and n_splits in (1, 2)):
                     # 保留已验收路径：A2+B10请求，N1/N2分别80/40条MFMA。
                     for request in range_constexpr(12):
                         if const_expr(request < 8 // M_WAVES):
@@ -218,15 +227,24 @@ def decode_down_tile(rows):
     return 16, (32 if rows <= 32 else 64), 2
 
 
-# Decode T1..64: global split-K=4, compact FP32 P[4,rows,R]. The row-dependent tile is the
+# Decode T1..64: compact FP32 P[split,rows,R]. The row-dependent tile is the
 # default, so the public API, the isolated stage checks and the benchmarks build the same kernel.
 @cache
-def make_decode_down(rows, bm=None, dn=None, waves=4, bk=128, prefetch_unroll=None):
+def make_decode_down(rows, bm=None, dn=None, waves=None, bk=None, prefetch_unroll=None, *, shape=QWEN38):
+    if shape not in (QWEN38, QWEN4):
+        raise ValueError('unsupported GR read shape')
+    K, R = shape.k, shape.r
+    # More independent workgroups and shorter per-wave K spans hide latency
+    # for Qwen4 T1..8. Larger decode tiles retain the established split count.
+    waves = (8 if shape == QWEN4 and rows <= 8 else 4) if waves is None else waves
+    bk = (512 if shape == QWEN4 and 19 <= rows <= 32 else 128) if bk is None else bk
     tile_bm, tile_dn, tile_unroll = decode_down_tile(rows)
+    if shape == QWEN4:
+        tile_unroll = 1
     bm = tile_bm if bm is None else bm
     dn = tile_dn if dn is None else dn
     prefetch_unroll = tile_unroll if prefetch_unroll is None else prefetch_unroll
-    split = 4
+    split = decode_split_k(rows, shape)
     assert dn % 16 == 0 and R % dn == 0 and bm % 16 == 0 and bm * dn * waves * 4 <= 65536
     assert waves > 0 and bk > 0 and K % (waves * bk * split) == 0
     assert prefetch_unroll in (1, 2)

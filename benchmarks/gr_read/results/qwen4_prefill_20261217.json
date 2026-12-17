@@ -1,0 +1,259 @@
+{
+  "schema_version": 1,
+  "date_utc": "2026-12-17",
+  "implementation_base_commit": "b038a5ec97393718b4bee7706f974d17866b8559",
+  "scope": "Qwen4 GR read; normalized BF16 input, Down/SiLU/Up/four-branch mixing; no GR write or RMSNorm",
+  "target": "Original SGLang torch.compile full-row Total; speedup > 1 for each of the 21 default prefill cases",
+  "environment": {
+    "physical_gpu": 5,
+    "gpu": "AMD Instinct MI308X",
+    "arch": "gfx942:sramecc+:xnack-",
+    "compute_units": 80,
+    "torch": "2.10.0+rocm7.2.4.git3d3aa833",
+    "hip": "7.2.53211",
+    "flydsl": "0.5.5"
+  },
+  "baseline": {
+    "formula": "SGLang hyperconnection.py::_mix_compute",
+    "compile_options": "default",
+    "full_rows": true,
+    "mix_function_ast_identical_to_local_sglang": true,
+    "local_sglang_file_sha256": "b3b7a0567cef500ca806e790aebcc94262741eb4a5d5f0d2c3c3cb53880a4801",
+    "bundled_baseline_sha256": "fe059c17b5846fadd56768411c01483d63c4a65457b74af5aeb046e157122dda",
+    "provenance_note": "The source checkout commit does not itself contain this locally added file; the exact formula is checked against the local SGLang implementation."
+  },
+  "prefill_protocol": {
+    "buffers": 10,
+    "warmup": 2,
+    "iters": 10,
+    "seed": 131,
+    "scope_order": [
+      "down",
+      "up",
+      "total",
+      "torch_compile"
+    ],
+    "mode": "eager",
+    "record_total_partials": true
+  },
+  "prefill": [
+    {
+      "rows": 65,
+      "pyhip_us": 27.079999446868896,
+      "sglang_torch_us": 41.439998894929886,
+      "speedup": 1.5302806403757645
+    },
+    {
+      "rows": 96,
+      "pyhip_us": 27.01999992132187,
+      "sglang_torch_us": 41.920000687241554,
+      "speedup": 1.55144340522969
+    },
+    {
+      "rows": 128,
+      "pyhip_us": 28.64000014960766,
+      "sglang_torch_us": 54.36000041663647,
+      "speedup": 1.8980446973699177
+    },
+    {
+      "rows": 256,
+      "pyhip_us": 36.91999986767769,
+      "sglang_torch_us": 57.620000094175346,
+      "speedup": 1.5606717307878395
+    },
+    {
+      "rows": 512,
+      "pyhip_us": 54.240500554442406,
+      "sglang_torch_us": 99.74050149321556,
+      "speedup": 1.8388565826951355
+    },
+    {
+      "rows": 1024,
+      "pyhip_us": 81.16050064563751,
+      "sglang_torch_us": 155.7609960436821,
+      "speedup": 1.9191724398518044
+    },
+    {
+      "rows": 2048,
+      "pyhip_us": 141.74100011587143,
+      "sglang_torch_us": 284.08148884773254,
+      "speedup": 2.004229465119476
+    },
+    {
+      "rows": 4096,
+      "pyhip_us": 256.48149847984314,
+      "sglang_torch_us": 392.8225040435791,
+      "speedup": 1.5315822247289739
+    },
+    {
+      "rows": 8192,
+      "pyhip_us": 495.48299610614777,
+      "sglang_torch_us": 744.7440028190613,
+      "speedup": 1.5030667221111138
+    },
+    {
+      "rows": 10240,
+      "pyhip_us": 564.9429857730865,
+      "sglang_torch_us": 885.9249949455261,
+      "speedup": 1.5681670845655287
+    },
+    {
+      "rows": 12288,
+      "pyhip_us": 734.1240048408508,
+      "sglang_torch_us": 1001.9260048866272,
+      "speedup": 1.3647912318353255
+    },
+    {
+      "rows": 16384,
+      "pyhip_us": 988.6054992675781,
+      "sglang_torch_us": 1725.609004497528,
+      "speedup": 1.7454980836905813
+    },
+    {
+      "rows": 20480,
+      "pyhip_us": 1127.206027507782,
+      "sglang_torch_us": 1814.3900036811829,
+      "speedup": 1.6096347601092442
+    },
+    {
+      "rows": 24576,
+      "pyhip_us": 1389.248013496399,
+      "sglang_torch_us": 2162.911534309387,
+      "speedup": 1.5568937391285993
+    },
+    {
+      "rows": 28672,
+      "pyhip_us": 1653.4085273742676,
+      "sglang_torch_us": 2185.5520009994507,
+      "speedup": 1.3218463342935973
+    },
+    {
+      "rows": 30720,
+      "pyhip_us": 1728.6289930343628,
+      "sglang_torch_us": 3275.038003921509,
+      "speedup": 1.894586991840652
+    },
+    {
+      "rows": 32768,
+      "pyhip_us": 1916.3709878921509,
+      "sglang_torch_us": 3410.0180864334106,
+      "speedup": 1.7794143764324817
+    },
+    {
+      "rows": 36864,
+      "pyhip_us": 2172.371983528137,
+      "sglang_torch_us": 2875.3350973129272,
+      "speedup": 1.3235924229896905
+    },
+    {
+      "rows": 49152,
+      "pyhip_us": 2836.1549377441406,
+      "sglang_torch_us": 5085.447549819946,
+      "speedup": 1.793078185589141
+    },
+    {
+      "rows": 61440,
+      "pyhip_us": 3521.5585231781006,
+      "sglang_torch_us": 6324.693441390991,
+      "speedup": 1.7959927116824246
+    },
+    {
+      "rows": 65536,
+      "pyhip_us": 3797.4205017089844,
+      "sglang_torch_us": 6571.894884109497,
+      "speedup": 1.7306207940763718
+    }
+  ],
+  "aggregate": {
+    "target_met": true,
+    "at_or_below_1x": [],
+    "speedup_min": 1.3218463342935973,
+    "speedup_max": 2.004229465119476,
+    "speedup_geomean": 1.646365203580253
+  },
+  "accuracy": {
+    "reference": "Original Qwen3.8 reference_bf16 and tolerances",
+    "p_tolerance": {
+      "rtol": 0.015625,
+      "atol": 2e-05
+    },
+    "y_tolerance": {
+      "rtol": 0.01,
+      "atol": 0.005
+    },
+    "pytest": {
+      "tests": 283,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 13,
+      "passed": 270
+    },
+    "checkpoint_cases": 810,
+    "extra_verify_cases": 10368,
+    "decode_graph_replays": 50688,
+    "checkpoint_p_equal_to_reference": true,
+    "public_prepared_equal": true
+  },
+  "verify_graph_protocol": {
+    "weights": 100,
+    "rounds": 3,
+    "samples": 7,
+    "seed": 707,
+    "graph_passes": 2,
+    "replays_per_sample": 3,
+    "mode": "cuda_graph",
+    "scenario_max_rows": 128,
+    "production_decode_max_rows": 64,
+    "record_total_partials": true
+  },
+  "verify_graph": [
+    {
+      "rows": 65,
+      "pyhip_us": 22.063318888346355,
+      "sglang_torch_us": 34.82492129007975,
+      "speedup": 1.5784081019865945
+    },
+    {
+      "rows": 96,
+      "pyhip_us": 22.468719482421875,
+      "sglang_torch_us": 39.255008697509766,
+      "speedup": 1.747095945019049
+    },
+    {
+      "rows": 128,
+      "pyhip_us": 24.302196502685547,
+      "sglang_torch_us": 53.59109242757162,
+      "speedup": 2.2051954201608672
+    }
+  ],
+  "tested_sources_sha256": {
+    "benchmarks/gr_read/bench_gr_read_compare.py": "f8fa79dcd855a595736fb48d773e84265d910d2b222f8ab8e931362dbdd56baa",
+    "src/pyhip/testing/gr_read.py": "68a5e87a3bb8b4e710e4d9b489caaffec260e2b50f437fc1ee955fce6756d36a",
+    "src/pyhip/ops/gr_read/__init__.py": "0d82101428fab01935ca0669497ed63bf453f228e17b68588b6f764ea8868ebf",
+    "src/pyhip/ops/gr_read/flydsl/up.py": "ef5f443eff0ca33c2a98733f74c98356a5c16785a2c7637cfcaaef7885f5dc2b",
+    "src/pyhip/ops/gr_read/flydsl/helpers.py": "87ba8e1af750ecaa4ad2b28ad67ab35b73d407cb6b32fbba112b21e7cb4c8a7b",
+    "src/pyhip/ops/gr_read/flydsl/shapes.py": "d8464d9cfcfdade9c623ae9fe2aa096a038afc2d83f4c3fe31c52ed42ab473e5",
+    "src/pyhip/ops/gr_read/flydsl/down.py": "99c8b471704ebecb17ff9850897365a1d6a44e6e01021ec52be1b3cc534b7eb0",
+    "src/pyhip/ops/gr_read/flydsl/config_r256.py": "cb79d17d27112361a33a79e04abe2c4af42d16b8cd47eb49de6dff1fe6a0dfa1",
+    "src/pyhip/ops/gr_read/flydsl/up_r256.py": "1e384618a0d7b046395f02cafe4d32f6393b09a2daca07b38e0eeeb28d893b05",
+    "src/pyhip/ops/gr_read/flydsl/precision.py": "950178bf54b4e158969a615eae451dec0bd1aec5519d131fdfcedc7a520d848a",
+    "src/pyhip/ops/gr_read/flydsl/host.py": "675ff831961bdeef4ff4fbcb38d620f9d3a89259849f8ece077867708ac83b26",
+    "src/pyhip/ops/gr_read/flydsl/up_scheduled_r256.py": "495b0077e7780e148a4e66b6d0db92f835db575e9b96fd238bac59b054adffbe",
+    "src/pyhip/ops/gr_read/flydsl/__init__.py": "fc083b5908ffc0b4634da9247cfb36f1b1312a0617199a123bc6b7e00319727e",
+    "src/pyhip/ops/gr_read/flydsl/down_r256.py": "2646108222af8250fc50ea406ec98943c496a8f4bb2f0daa6bb4d2c2c58dbee8",
+    "src/pyhip/ops/gr_read/flydsl/common.py": "e484b5a48e8564f56212a8e693e382f0d51459a203989cccba2bbaa0356c03a4",
+    "benchmarks/gr_read/baselines.py": "fe059c17b5846fadd56768411c01483d63c4a65457b74af5aeb046e157122dda"
+  },
+  "raw_evidence": {
+    "directory": "/app/ai-framework-labs-private/hyperconnection/qwen4/prefill_optimization_20261217",
+    "files": {
+      "final_qwen4_vs_sglang/perf.jsonl": "ee006010e9ef13dbf1bc43ba19c2dec7fd02bedb3d32b6cb1c663dc85147e1cf",
+      "final_verify_perf_gpu5/perf.qwen4.jsonl": "7d9d1be45fd662896502256e07554688bc9b6ee546ccc557785561e0ab60c6a2",
+      "final_accuracy_v2/pytest.xml": "1275b2ce44a03c6b3b0538444ddaaa704b02d65aba68aa47c1919c364d7e6752",
+      "final_accuracy_v2/weights.qwen4.json": "de2ee418d39f14f4000db6b50491dd8a739bf1d9ccad51dc15e42963b86e6fff",
+      "final_accuracy_v2/weights.qwen4-fp8.json": "af456e48c879118cb80b01014135037ba38608c7fdbefa85fbb95d228546e2e1",
+      "verify_full.json": "12aa20991626a9d2b3ae064ea0e5c94fa872242c43e168f477afbe6f298e9dee",
+      "sglang_baseline_provenance.json": "1e3f975791d03cd3f116ee63b7006a9081c0844ac71742451f09a4489fb6f81d"
+    }
+  }
+}
