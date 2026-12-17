@@ -17,7 +17,7 @@ GROUPS = K // BK // GROUP_STEPS
 
 
 @cache
-def make_down(*, n_splits=1, block_m=64, num_waves=4, block_k=64, swizzle_shift=3, shape=QWEN38):
+def make_down(*, n_splits=1, block_m=64, num_waves=4, block_k=64, swizzle_shift=3, shape=QWEN38, rows_hint=None):
     """Build a complete-K Down with tunable M/N tiles, waves, BK and LDS swizzle.
 
     N1/N2/N4 retain their original M64/W4/BK64 configurations.
@@ -28,10 +28,10 @@ def make_down(*, n_splits=1, block_m=64, num_waves=4, block_k=64, swizzle_shift=
     Runtime rows bound all tail loads/stores; weight packing is unchanged.
     """
     if shape == QWEN4:
-        if (block_m, n_splits, block_k) == (16, 16, 32) and num_waves in (4, 8):
-            from .down_r256 import make_down_r256
-            return make_down_r256(waves=num_waves)
-        raise ValueError('Qwen4 Down requires M16/N16/BK32 with four or eight K waves')
+        if rows_hint is None:
+            raise ValueError('Qwen4 prefill requires its numerical row policy')
+        from .down_r256 import make_down_r256
+        return make_down_r256(rows_hint)
     if shape != QWEN38:
         raise ValueError('unsupported GR read shape')
     K, R = shape.k, shape.r

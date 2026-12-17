@@ -83,10 +83,10 @@ def select_prefill_config(rows, compute_units, shape=QWEN38):
     if not isinstance(compute_units, int) or isinstance(compute_units, bool) or compute_units <= 0:
         raise ValueError('compute_units must be a positive integer')
     if shape == QWEN4:
-        # BF16 MFMA / FP32 compensated segments plus selective rounding repair.
-        # The packed layout and Qwen3.8 configurations remain unchanged.
-        waves = 8 if compute_units == 80 and 0 < rows <= 128 else 4
-        return 16, waves, 16, 32, 32, 32, 3
+        from .config_r256 import tile_config, up_config
+        dm, dw, dn, dk = tile_config(rows)
+        um, un = up_config(rows)
+        return dm, dw, dn, dk, um, un, dk.bit_length() - 4
     if shape != QWEN38:
         raise ValueError('unsupported GR read shape')
     dm, dw, dn, dk = select_down_config(rows, compute_units)

@@ -108,10 +108,10 @@ def prepare_gr_read(x, w_down, w_up):
     """Compatibility tuple for historical scripts; current tests use the public object."""
     reader = prepare_reader(x, w_down, w_up)
     down = reader.down
-    if reader.correction_workspace is not None and reader.rows:
-        compiled, queue = down, reader.correction_workspace
+    if reader.down_workspace is not None and reader.rows:
+        compiled, workspace = down, reader.down_workspace
         def down(X, W, P, rows, stream):
-            return compiled(X, W, P, queue, rows, stream)
+            return compiled(X, W, P, workspace, rows, stream)
     return (reader.w_down, reader.w_up, reader.partial, reader.output,
             down, reader.up, reader.down_config, reader.up_config[1])
 

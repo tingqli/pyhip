@@ -466,3 +466,46 @@ Prefill 的默认参考恢复为两种尺寸共用的 `reference_bf16`，P/Y 容
 额外确认 GPU6/7 跨设备/stream 9 项通过，当前生产 T128 的 81 对真实权重按原 P/Y 容差通过，public/stage 逐位一致。该报告中 P 对 reference 的 `p_bitexact=false` 不影响通过，因为原标准使用数值容差。FP64 诊断单独记录，未替换通过条件。
 
 详细逐档记录和命令：`/app/ai-framework-labs-private/hyperconnection/qwen4/gr_read_aligned_optimization.md`。全部候选、负结果、冻结标准、原始样本、逐点误差诊断和 `aligned_contract.json` 位于同目录的 `aligned_qwen38_20261210/`。暂不推进后续大 prefill 的生产修改，先解决本档原标准下的失败。
+
+## 2026-12-17：Qwen4 prefill 超过原始 SGLang Torch compile
+
+可复用的方法和迁移边界见 [优化与迁移经验](optimization_playbook.md)。完整交付表、测试环境和源码哈希已保存为仓库内的 [结果摘要](results/qwen4_prefill_20261217.json)，不依赖实验目录即可核对。
+
+本轮目标是完整 Total 快于原始 SGLang `torch.compile`。对照 `_mix_compute` 与本地 SGLang 源函数 AST 完全一致，保持默认 compile 选项和完整 batch 一次调用；未更改冻结对照。
+
+物理 GPU5、MI308X/gfx942/80CU，原 eager 协议（10 buffers、2 warmups、10 samples）。**21/21 默认 prefill 档位加速比大于 1，范围 1.322–2.004×，几何平均 1.646×。** Speedup = SGLang Torch Total / PyHIP Total。单位 µs。
+
+| T | SGLang Torch compile | PyHIP Total | Speedup |
+|---:|---:|---:|---:|
+| 65 | 41.440 | 27.080 | 1.530× |
+| 128 | 54.360 | 28.640 | 1.898× |
+| 512 | 99.741 | 54.241 | 1.839× |
+| 4096 | 392.823 | 256.481 | 1.532× |
+| 16384 | 1725.609 | 988.605 | 1.745× |
+| 28672 | 2185.552 | 1653.409 | 1.322× |
+| 65536 | 6571.895 | 3797.421 | 1.731× |
+
+Down 采用 BF16 MFMA / FP32 split-K，按原 Torch BF16 参考的分片和 token-tile K 遍历顺序归约；共享输入和双缓冲复用原流水线。1024 行组在一次 grid 中处理，尾组单独处理。此前的 TwoSum、绝对值点积、FP64 舍入校正和 Int32 队列被 FP32 partial 工作区替代。工作区、P/Y 均按调用独占，packing 不变。
+
+SiLU 使用 FP32 exp/div，修复近似倒数在 D=23.75 附近的 BF16 舍入差异。小 batch 的 Up 使用寄存器混合；T≥257 的 Up 移植原 Qwen3.8 的预取流水线并适配 R256/H2048，保留四分支 FMA 顺序。T65–128 的统一入口在运行时选择三套数值策略，保留原有预热复用和 Graph 行为。
+
+最终版本验证：
+
+- 官方完整精度脚本 `scripts/test_gr_read_accuracy.sh --gpus 4,5` 退出码 0：270 项 pytest 通过、13 个既定 FP64 诊断 skipped；两种 shape 的完整 decode/prefill 矩阵通过，50,688 次 prepared/public decode Graph replay。
+- 两份 Qwen4 checkpoint 共 810 个真实权重组合通过原 P/Y 容差；P 实测与原参考逐位一致，public/stage 一致。
+- 额外 T65–128 ×81 对权重 ×初始/改变 X，共 10,368 次检查通过；包含 public Graph replay、prepared 对照与原 P/Y 容差。
+- 原 reference、容差、权重 preshuffle、Qwen3.8 数值代码和 decode kernel 保持不变；AST/源码核对记录在实验目录。
+
+原先的真实权重失败并非都来自“精度不足”：更精确的 FP64 结果也可能在 BF16 舍入边界处偏离原 Torch 归约。本轮对齐的是既定参考的 FP32 运算顺序，未提高或降低验收阈值。
+
+完整 21 档结果、原始样本、基线公式核对、验证日志和失败实验保存在：
+
+`/app/ai-framework-labs-private/hyperconnection/qwen4/prefill_optimization_20261217`
+
+[完整报告](/app/ai-framework-labs-private/hyperconnection/qwen4/prefill_optimization_20261217/report.md) · [性能原始数据](/app/ai-framework-labs-private/hyperconnection/qwen4/prefill_optimization_20261217/final_qwen4_vs_sglang/perf.jsonl) · [完整精度日志](/app/ai-framework-labs-private/hyperconnection/qwen4/prefill_optimization_20261217/final_accuracy_v2/console.log) · [verify 扩展验证](/app/ai-framework-labs-private/hyperconnection/qwen4/prefill_optimization_20261217/verify_full.json)
+
+同一验证路径仍可用一条命令运行：
+
+```bash
+python3 /app/pyhip/tests/ops/gr_read/test_gr_read.py --gpu 5 --shape qwen4
+```

@@ -92,7 +92,7 @@ def test_extended_graph_scenario_uses_public_prefill(bench, shape, rows):
         assert cases[0].p.data_ptr() != cases[1].p.data_ptr()
         assert cases[0].y.data_ptr() != cases[1].y.data_ptr()
         if shape == 'qwen4':
-            assert cases[0].queue.data_ptr() != cases[1].queue.data_ptr()
+            assert cases[0].workspace.data_ptr() != cases[1].workspace.data_ptr()
         records = []
         calls = [lambda c=c, i=i: bench.capture_total_call(c, i, len(cases), records)
                  for i, c in enumerate(cases)]

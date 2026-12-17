@@ -231,9 +231,9 @@ def test_checkpoint_rounding_regressions(gpu, rows, prefix, row, col, field):
     torch.testing.assert_close(got[row-offset, col], expected[row-offset, col], **(DOWN_TOLERANCE if field == 'p' else OUTPUT_TOLERANCE))
 
 
-@pytest.mark.parametrize('rows', (65, 129))
-def test_qwen4_full_correction_queue_replay(gpu, rows):
-    """Fill every queue slot, then replay zero input without clearing scratch."""
+@pytest.mark.parametrize('rows', (65, 129, 1025))
+def test_qwen4_splitk_workspace_replay(gpu, rows):
+    """Poison partials and replay nonzero/zero inputs, including a tail group."""
     from pyhip.ops.gr_read import prepare_weights
     from pyhip.ops.gr_read.flydsl import GRReadPrefill
     from pyhip.testing.gr_read import capture_decode, guarded
@@ -244,20 +244,20 @@ def test_qwen4_full_correction_queue_replay(gpu, rows):
     wd[:, 0], wd[:, 32] = -18.5, -1.
     wu = torch.zeros((8192, 256), dtype=x.dtype, device=gpu)
     reader = GRReadPrefill(rows, *prepare_weights(wd, wu))
-    queue, storage = guarded(reader.correction_workspace.shape, torch.int32, gpu)
-    reader.correction_workspace = queue
+    workspace, storage = guarded(reader.down_workspace.shape, torch.float32, gpu)
+    reader.down_workspace = workspace
     graph = capture_decode([lambda: reader(x)])
     for nonzero in (True, False, True):
         x.copy_(original if nonzero else torch.zeros_like(original))
-        queue.fill_(97)
+        workspace.fill_(float('nan'))
         reader.partial.fill_(float('nan'))
         graph.replay()
         p, y = reference_fp64_prefill(x, wd, wu)
         torch.testing.assert_close(reader.partial, p, rtol=0, atol=0)
         torch.testing.assert_close(reader.output, y, **OUTPUT_TOLERANCE)
-        counts = queue.reshape(-1, 130)[:, 0]
-        assert torch.all((counts >= 0) & (counts <= 64))
-        assert counts.max().item() == (64 if nonzero else 0)
+        assert torch.isfinite(workspace).all()
+        if not nonzero:
+            assert torch.count_nonzero(workspace) == 0
         assert torch.all(storage[:16] == 97) and torch.all(storage[-16:] == 97)
 
 
@@ -284,29 +284,18 @@ def test_qwen4_rounding_repair_extreme_exponents(gpu, case):
     torch.testing.assert_close(reader.output, expected_y, **OUTPUT_TOLERANCE)
 
 
-@pytest.mark.parametrize('rows', (65, 129))
-def test_qwen4_correction_absolute_dot_bound(gpu, rows):
-    """Queue magnitudes must bound the independent raw-weight absolute dot."""
+@pytest.mark.parametrize('rows', (65, 129, 1025))
+def test_qwen4_silu_reciprocal_midpoint(gpu, rows):
+    """The D=23.75 midpoint must match the original Torch SiLU rounding."""
     from pyhip.ops.gr_read import prepare_weights
     from pyhip.ops.gr_read.flydsl import GRReadPrefill
-    from pyhip.testing.gr_read import make_decode_inputs
-    x, wd, wu = make_decode_inputs(rows, 6167, 'qwen4')
+    x = torch.zeros((rows, 8192), dtype=torch.bfloat16, device=gpu)
+    x[:, 0] = 1.
+    wd = torch.zeros((256, 8192), dtype=x.dtype, device=gpu)
+    wd[:, 0] = 23.75
+    wu = torch.full((8192, 256), .01, dtype=x.dtype, device=gpu)
     reader = GRReadPrefill(rows, *prepare_weights(wd, wu))
-    reader.run_down(x)
-    queue = reader.correction_workspace.reshape(-1, 130)
-    counts = queue[:, 0]
-    live = torch.arange(64, device=gpu)[None, :] < counts[:, None]
-    assert live.any()
-    encoded = queue[:, 2::2] & 255
-    buckets = torch.arange(len(queue), device=gpu)[:, None]
-    rr = (buckets // 64) * 16 + encoded // 16
-    cc = (buckets // 4 % 16) * 16 + encoded % 16
-    rr, cc = rr.expand_as(encoded)[live], cc.expand_as(encoded)[live]
-    assert torch.all((rr >= 0) & (rr < rows) & (cc >= 0) & (cc < 256))
-    assert torch.unique(rr * 256 + cc).numel() == int(live.sum())
-    recorded = queue[:, 3::2].contiguous().view(torch.float32)[live].double()
-    expected = (x.double().abs() @ wd.double().abs().T)[rr, cc]
-    waves = reader.down_config[1]
-    n = 8192 // waves + waves + 2
-    gamma = n * 2.**-24 / (1 - n * 2.**-24)
-    torch.testing.assert_close(recorded, expected, rtol=gamma, atol=0)
+    actual = reader(x)
+    expected_p, expected_y = reference_prefill(x, wd, wu)
+    torch.testing.assert_close(reader.partial, expected_p, rtol=0, atol=0)
+    torch.testing.assert_close(actual, expected_y, **OUTPUT_TOLERANCE)

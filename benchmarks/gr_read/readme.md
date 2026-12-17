@@ -1,6 +1,6 @@
 # GR read：接入、性能与框架预热
 
-公共入口为 `gr_read(x, packed_down, packed_up, output=None)`。两种尺寸都按输入实际行数选择 T1–64 decode 或 T65 起的 prefill，内部申请工作区并缓存编译产物。Qwen4 prefill 使用 Down、舍入校正、Up 三个 GPU kernel；decode 和 Qwen3.8 保留两个 kernel。输入不额外补行。
+公共入口为 `gr_read(x, packed_down, packed_up, output=None)`。两种尺寸都按输入实际行数选择 T1–64 decode 或 T65 起的 prefill，内部申请工作区并缓存编译产物。Qwen4 prefill 使用 Down、split-K 归约/SiLU、Up；常规尺寸为三个 GPU kernel，包含完整 1024 行分组和非空尾组时为五个。decode 和 Qwen3.8 保留两个 kernel。输入不额外补行。
 
 | 模型 | C | H | R | K | 每份 packed 权重元素数 |
 |---|---:|---:|---:|---:|---:|
@@ -9,15 +9,19 @@
 
 两种形状的 HC 输入和权重都是 BF16。`prepare_weights` 根据原始矩阵形状识别，公共 `gr_read` 联合校验输入宽度和 packed 长度，调用方式保持一致。Qwen3.8 保留原 kernel、配置和数值路径。
 
-Qwen4 prefill 的生产矩阵计算使用 **BF16 MFMA / FP32 累加**。Down 对 K16 小段执行 BF16 MFMA，并累加为 FP32，采用 TwoSum 补偿合并，并用绝对值点积估计误差。只有误差区间跨过 BF16 舍入节点的结果进入校正队列；校正优先使用补偿 FP32 标量点积，仍不确定或操作数指数超出快速路径证明范围时，才逐点使用标量 FP64。没有 FP64 MFMA。FP32 分片的最终合并、直接 BF16 舍入和区间判断仍使用标量 FP64。
+Qwen4 prefill 的生产矩阵计算使用 **BF16 MFMA / FP32 split-K**。Down 复用原流水线的共享输入加载和双缓冲预取，按固定顺序归约 FP32 分片。分片长度、K 遍历顺序和 token tile 的起点按 gfx942/80CU 上的原 Torch BF16 reference 对齐；这些只依赖形状，不依赖权重内容，也不在运行时调用 Torch reference 或 autotuner。T>1024 时，各 1024 行组在同一次 grid 中处理，尾组使用自己的形状配置。
 
-D 先直接 RNE 为 BF16，再执行 SiLU(D/4) 并舍入为 BF16 P。正常范围使用 FP32 exp/div；很小输入和负值下溢尾部使用标量 FP64。全部 65,536 种 BF16 输入编码继续对照独立 FP64 oracle。Up 仍为 BF16 MFMA / FP32 累加，不在 logits 上增加 BF16 舍入。
+归约结果先舍入 BF16 D，再用 FP32 `z / (1 + exp(-z))` 计算 SiLU(D/4)，最后写 BF16 P。生产路径不再使用 TwoSum、绝对值点积、校正队列或 FP64。Up 保留 BF16 MFMA / FP32 logits 和原四分支 FMA 顺序，在寄存器内完成混合并直接写 Y，省去完整 logits 的 LDS 写回/读取。独立 FP64 数值辅助函数保留用于诊断。
 
 两种形状的 prefill 都以原 Qwen3.8 `reference_bf16` 验收，P/Y 容差为 `rtol=0.015625, atol=2e-5` / `rtol=0.01, atol=0.005`。Decode 保留原 FP64 reference 和原容差。独立 FP64 prefill oracle 与额外舍入边界探针保留作诊断，不替换原验收标准，也不要求 P 与 FP64 oracle 逐位一致。原标准下的超差仍须修复。权重 N16/K32 preshuffle 和 Up H64 交错布局保持不变。
 
-Qwen4 prefill 的 Down 配置为 M16/N16/BK32；当前 80-CU 设备的 T≤128 使用 8 个 K wave，其余使用 4 个。Up 仍为 M32/H64（N32）。每次调用额外申请一个 Int32 校正队列，元素数为 `ceil(T/16) * 16 * 4 * 130`；队列计数在 Down 中覆盖，无需清零 kernel。`run_down()` 的阶段时间包含 Down 和舍入校正两个 kernel，Total 包含三个 kernel。这是 `30c2daf` 的历史实现检查点，目前正按原 Qwen3.8 标准逐档优化；未通过本档原标准的候选不会替换它。大 prefill 的性能仍需优化，不能沿用上一版 FP64 路径的性能结论。
+Down 使用四个 wave；T≤128 按原数值分组选择 M16/M32/M64、N64，较大尺寸使用 M64/N128。K64/K128/K256 来自数值分段配置；物理 tile 在数值 tile 边界内截断，不改变累加顺序。Up 在 T≤128 使用 M32/H64，T129–256 使用 M64/H64；T≥257 使用 M256 的权重双缓冲流水线，N 分片按 T≤512/1024/2048/更大选择 32/16/8/4。
+
+每次调用分配独立 FP32 `down_workspace`，保存 split-K partials。全部有效元素每次覆盖，不需要清零。工作区长度由 `config_r256.workspace_elements(T)` 计算，不能使用旧校正队列的长度公式。`run_down()` 包含 producer 和归约/SiLU；同时存在完整分组及尾组时，两组分别提交。公共接口、BF16 P 形状及权重 packing 保持不变。
 
 历史 FP64 MFMA 路径、高半字 LDS 转换、寄存器/预取优化及本次新路径的实验和负结果保存在 [优化记录](optimization_notes.md)。
+
+跨形状/平台迁移的方法、失败路径和验证流程见 [优化与迁移经验](optimization_playbook.md)；本轮完整 21 档结果、环境及已测源码哈希见 [结果摘要](results/qwen4_prefill_20261217.json)。
 
 
 
@@ -49,15 +53,17 @@ assert y is out
 
 函数默认每次申请独立输出，仍持有的旧输出不会被下一次调用覆盖。中间 P 由 PyHIP 管理：decode 为紧凑 FP32 `[S,T,R]`，Qwen4 T1–8 使用 S=8，其余 decode 使用 S=4；prefill 为 BF16 `[T,R]`。准备对象可用 `GRReadDecode.split_k` 查询分片数，不应硬编码内部 P 长度。缓存按 device、shape 和执行配置隔离，只保留编译产物，不持有调用方输入、权重或工作区。并发 stream 可共享只读权重和代码，工作区由 Torch 分配器隔离；调用方遵循正常的 Torch stream 依赖规则。
 
-Qwen4 decode T1–32 的当前策略：T1–8 Down 用 8 个 K 分片、8 waves、BK128；T9–18 保留原 Down 配置；T19–32 Down 使用 BK512。Up 在 T1–64 用 8 waves，并仅在预载权重的小 batch 路径跳过无效物理行的激活计算。T33–64 的 Down 与 Qwen3.8 保留原配置，weight preshuffle 不变。Prefill 使用上文的补偿与舍入校正路径。针对 PR126 对照报告的 profiler 依据、逐档结果及验证边界见 [优化记录](optimization_notes.md)。
+Qwen4 decode T1–32 的当前策略：T1–8 Down 用 8 个 K 分片、8 waves、BK128；T9–18 保留原 Down 配置；T19–32 Down 使用 BK512。Up 在 T1–64 用 8 waves，并仅在预载权重的小 batch 路径跳过无效物理行的激活计算。T33–64 的 Down 与 Qwen3.8 保留原配置，weight preshuffle 不变。Prefill 使用上文的有序 split-K 和流水线路径。针对 PR126 对照报告的 profiler 依据、逐档结果及验证边界见 [优化记录](optimization_notes.md)。
 
-Graph capture 前，用同一函数预热需要的 shape/配置和 device；缓存未命中时在 capture 内调用会明确报错。两种 shape 各自预热。Graph replay 复用捕获时的地址，输出随 replay 更新。框架传入 X24、实际只有 17 行有效时，编译/执行仍是 T24，P 始终为 `[4,24,R]`；有效前缀由框架消费。普通 X17 则只编译并执行 T17，不自动编译 1..17。Qwen4 prefill 在 80CU 上分 T65–128 与 T≥129 两组配置；原生 decode 仍按需要的实际 T 逐档预热。
+Graph capture 前，用同一函数预热需要的 shape/配置和 device；缓存未命中时在 capture 内调用会明确报错。两种 shape 各自预热。Graph replay 复用捕获时的地址，输出随 replay 更新。框架传入 X24、实际只有 17 行有效时，编译/执行仍是 T24，P 始终为 `[4,24,R]`；有效前缀由框架消费。普通 X17 则只编译并执行 T17，不自动编译 1..17。Qwen4 prefill 的缓存区分数值行数策略。T65–128 的统一入口包含三套分段策略，预热其中一个尺寸后可在 Graph 中处理其余尺寸；其他小尺寸及不同尾组分别预热。具有相同 Up 配置的完整 1024 倍数共享入口，Down 分组数量为运行时参数。原生 decode 仍按需要的实际 T 逐档预热。
 
 外部 output 必须与输入 T/device 匹配、连续且 16B 对齐，不能与 X 或 packed 权重重叠。T=0 返回空输出且不编译、不 launch。接口用于推理，梯度输入需在 `torch.no_grad()` / `inference_mode()` 中使用。
 
 诊断时仍可构造 `GRReadPrefill(T, packed_down, packed_up, partial=p, output=y)`，通过 `run_down(x)` / `run_up(x)` 查看 P 或分阶段计时。准备对象持有的 Y 会被下一次对象调用覆盖；这一旧对象语义与函数的默认输出生命周期不同。
 
 ## 交付测量协议与 64% 折算
+
+最终性能验收以原始 SGLang `torch.compile` 的完整 Total 为对照，逐档检查加速比是否大于 1。Qwen3.8 ×64% 仅作为尺寸缩放分析，不替代该竞争基线。
 
 交付性能使用 `scripts/test_gr_read_perf.sh` / `bench_gr_read_compare.py` 的既有计时器：
 
@@ -66,17 +72,17 @@ Graph capture 前，用同一函数预热需要的 shape/配置和 device；缓�
 | Decode / MTP verify，T1–128 | CUDA/HIP Graph replay | 合成 BF16 输入/权重，100 对权重；seed707；每图两轮权重，每样本三次 replay，3 轮 × 7 样本 |
 | Prefill，原有 21 档 T65–65536 | eager `cudaPerf`，不加 Graph | 10 个独立 buffer；seed131；2 次预热、每阶段 10 个样本 |
 
-Down、Up、Total 分别计时；Total 始终调用 `gr_read(..., output=out)`，内部申请 P（Qwen4 prefill 另申请校正队列），复用 Y。Packing、JIT 和正确性检查不在计时区间。`cudaPerf` 原有的事件与测前 GPU sleep 保留，不能换成私有全 Graph 实验再混入交付表。
+Down、Up、Total 分别计时；Total 始终调用 `gr_read(..., output=out)`，内部申请 P（Qwen4 prefill 另申请 FP32 split-K 工作区），复用 Y。Packing、JIT 和正确性检查不在计时区间。`cudaPerf` 原有的事件与测前 GPU sleep 保留，不能换成私有全 Graph 实验再混入交付表。
 
 Graph 是测量场景，生产分流阈值仍为 T64。T65–128 的 Graph 测量调用公共 prefill 路径，使用该路径原有精度基准，并导出 `kernel_route` / `accuracy_reference`。Prefill 原 21 档不变，所以 T65/96/128 同时在 Graph 和 eager 表中出现，必须分开比较。原 accuracy CLI 仍按原生 decode T1–64 校验；新增范围由性能入口自身的前后输入及阶段检查覆盖。
 
-两种形状的 K、R 各缩小到 80%，基础 GEMM FLOPs 与两份 BF16 权重字节数的比例都是 64%。按指定模型计算 `参考时间 = 0.64 × Qwen3.8`，`差距倍数 = Qwen4 / 参考时间`。这不是硬性时延定律：固定 launch 开销、X/Y 字节数及校正工作不会自动缩放为 64%。
+两种形状的 K、R 各缩小到 80%，基础 GEMM FLOPs 与两份 BF16 权重字节数的比例都是 64%。按指定模型计算 `参考时间 = 0.64 × Qwen3.8`，`差距倍数 = Qwen4 / 参考时间`。这不是硬性时延定律：固定 launch 开销、X/Y 字节数及 split-K 归约工作不会自动缩放为 64%。
 
-使用 GPU6、7 分别承载一种场景，使每组两种模型的对比在同卡完成；只跳过本次不需要的冻结性能对照，PyHIP 的采样协议不变：
+使用 GPU4、5 分别承载一种场景，使每组两种模型的对比在同卡完成；只跳过本次不需要的冻结性能对照，PyHIP 的采样协议不变：
 
 ```bash
-./scripts/test_gr_read_perf.sh --gpu 6 --phase decode --no-baselines --output-dir /tmp/gr-read-decode-new
-./scripts/test_gr_read_perf.sh --gpu 7 --phase prefill --no-baselines --output-dir /tmp/gr-read-prefill-new
+./scripts/test_gr_read_perf.sh --gpu 4 --phase decode --no-baselines --output-dir /tmp/gr-read-decode-new
+./scripts/test_gr_read_perf.sh --gpu 5 --phase prefill --no-baselines --output-dir /tmp/gr-read-prefill-new
 python3 benchmarks/gr_read/compare_shape_scaling.py \
   --decode-dir /tmp/gr-read-decode-new --prefill-dir /tmp/gr-read-prefill-new \
   --scale 0.64 --output-dir /tmp/gr-read-scaling-new
@@ -86,7 +92,7 @@ python3 benchmarks/gr_read/compare_shape_scaling.py \
 
 ## 性能数据
 
-以下是 Qwen3.8 的历史记录，不能视为当前 FlyDSL 版本或 Qwen4 的性能结果。当前功能迁移没有重新做性能采样；历史表中的 T33/T64 prefill 与当前公共分流边界不同。
+以下是 Qwen3.8 的历史记录，不能视为当前 FlyDSL 版本或 Qwen4 的性能结果。Qwen4 的当前测量与验证记录见 [优化记录](optimization_notes.md)；历史表中的 T33/T64 prefill 与当前公共分流边界不同。
 
 以下为 **2026-09-29 迁移后完整矩阵实测**：物理 GPU2，AMD Instinct MI308X / gfx942 / 80CU，PTL Enabled/VECTOR,F8；FlyDSL 0.3.1，ROCm PyTorch `2.12.0+rocm7.2.4.gitcf5ea6e.post2`，Triton `3.7.1`。默认 32 档 Decode 与 21 档 Prefill 均完成原正确性校验和性能采样。本轮检查阻止加载仓库 `tests/` 脚本及 SGLang，实际访问次数为 0。
 
@@ -178,7 +184,7 @@ Speedup = Torch compile Total / PyHIP Total; eager cudaPerf, full-row calls, no 
 ./scripts/test_gr_read_accuracy.sh --gpus 2,3 --output-dir /tmp/gr-read-accuracy-run1
 ```
 
-“全部”指以下固定矩阵，不是所有可能的 T：每种 shape 的 decode T=1..64，以及 prefill T=65/96/128/256/512/1024/2048/4096/8192/10240/12288/16384/20480/24576/28672/30720/32768/36864/49152/61440/65536，共 **170 个 shape/phase/T 性能配置**。每档测 Down、Up、公共 Total 和固定对照。默认 decode 为 100 对权重、3×7 个 Graph 样本；prefill 为 10 个 buffer、2 次预热、10 次 eager 样本。Qwen4 BF16 与 FP8 checkpoint 的 HC 都是相同尺寸的 BF16 算子，因此性能测两种尺寸；精度另读两份 checkpoint 验证。
+“全部”指以下固定矩阵，不是所有可能的 T：正式性能入口每种 shape 的 decode/verify T=1..128，以及 prefill T=65/96/128/256/512/1024/2048/4096/8192/10240/12288/16384/20480/24576/28672/30720/32768/36864/49152/61440/65536，共 **298 个 shape/phase/T 性能配置**。每档测 Down、Up、公共 Total 和固定对照。默认 decode 为 100 对权重、3×7 个 Graph 样本；prefill 为 10 个 buffer、2 次预热、10 次 eager 样本。Qwen4 BF16 与 FP8 checkpoint 的 HC 都是相同尺寸的 BF16 算子，因此性能测两种尺寸；精度另读两份 checkpoint 验证。
 
 性能脚本使用随机 BF16 X/权重，不需要 `/models`。这与优化记录里 **81 对真实权重、Graph A/B** 的测量协议不同，不能直接将时间互相比作优化收益。首次执行包括 JIT 和固定对照编译，完整矩阵可能耗时较长。
 
@@ -238,13 +244,13 @@ Qwen3.8 在 80CU 上的小 prefill 配置如下（公共入口的 prefill 从 T6
 | 257–512 | 32 / 4 / 5 / 512 | 256 / 40 | 6 |
 | 其余 T，或其它 CU 数 | 原 prefill 配置选择 | 原 M256 Up | 3 |
 
-所有非空调用都通过一个已编译 host 入口。Qwen4 prefill 依次提交 Down、舍入校正、Up 三个 kernel；decode 与 Qwen3.8 仍为 Down、Up 两个 kernel。Host 提交与算法配置选择相互独立。单独的 Down/Up 入口用于分阶段检查和计时，其它 CU 数的配置没有在本机做性能验收。
+所有非空调用都通过一个已编译 host 入口。Qwen4 prefill 常规尺寸依次提交 Down、split-K 归约/SiLU、Up 三个 kernel；完整组加尾组时为五个。decode 与 Qwen3.8 仍为 Down、Up 两个 kernel。Host 提交与算法配置选择相互独立。单独的 Down/Up 入口用于分阶段检查和计时，其它 CU 数的配置没有在本机做性能验收。
 
 测试辅助函数集中在 `pyhip.testing.gr_read`；业务接入使用公共 `gr_read` 函数。
 
 ### 框架侧编译预热：MI308X / 80CU 的建议档位
 
-**以下表格针对 Qwen3.8 的 MI308X、gfx942、80CU、BF16 配置，覆盖输入 T65–65536。Qwen4 prefill 当前可用 T65、T129 分别预热两组配置。** `common.py` 中的配置选择使用该机器上实测校准的 CTA 轮数成本和 tile 参数，是经验公式；中间 T 通过公式选择配置，不表示每个 T 都已实测最优。更换 GPU 型号、可用 CU 数或机器配置后，应重新做正确性与性能实测，再确认选型及预热档位。ROCm、Torch/FlyDSL 版本变化也应复验，不能直接把这张表当作跨机器的最优配置。
+**以下表格针对 Qwen3.8 的 MI308X、gfx942、80CU、BF16 配置，覆盖输入 T65–65536。Qwen4 prefill 应按上文的数值行数策略预热，T65/T129 两个尺寸不能覆盖全部策略。** `common.py` 中的配置选择使用该机器上实测校准的 CTA 轮数成本和 tile 参数，是经验公式；中间 T 通过公式选择配置，不表示每个 T 都已实测最优。更换 GPU 型号、可用 CU 数或机器配置后，应重新做正确性与性能实测，再确认选型及预热档位。ROCm、Torch/FlyDSL 版本变化也应复验，不能直接把这张表当作跨机器的最优配置。
 
 框架以最终传给 `gr_read` 的 `x.shape[0]` 为准安排预热：decode 的 T1–64 按实际需要的行数分别预热；prefill 按配置组合复用编译产物。当前 80CU 选型在 T65–65536 内共有 **11 种 Down/Up 配置组合**，可在加载权重后、Graph capture 前，选择每组一个代表 T 调用 `gr_read()`：
 

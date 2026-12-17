@@ -2,7 +2,7 @@
 
 性能入口、完整性能数据、公共接口接入示例和 MI308X/80CU 预热档位见 [benchmark README](../../../benchmarks/gr_read/readme.md)。正式性能脚本为 [bench_gr_read_compare.py](../../../benchmarks/gr_read/bench_gr_read_compare.py)，固定 Torch/Triton 对照集中在同目录的单文件 `baselines.py`。
 
-`test_gr_read.py` 保留 Qwen3.8 回归与兼容 CLI；`test_gr_read_shapes.py` 增加 Qwen4 和双尺寸共存回归；`test_gr_read_precision.py` 覆盖直接 FP64→BF16 舍入、全部 BF16 输入的 SiLU、累加中点和真实权重精度回归。输入生成、参考计算、guard 和共用正确性检查位于 [pyhip.testing.gr_read](../../../src/pyhip/testing/gr_read.py)；benchmark 不加载本目录的测试脚本。
+`test_gr_read.py` 保留 Qwen3.8 回归与兼容 CLI；`test_gr_read_shapes.py` 增加 Qwen4 和双尺寸共存回归；`test_gr_read_precision.py` 覆盖数值辅助函数、split-K 工作区重放、SiLU 舍入边界及真实权重回归；独立 FP64 prefill 探针仍作为显式诊断。输入生成、参考计算、guard 和共用正确性检查位于 [pyhip.testing.gr_read](../../../src/pyhip/testing/gr_read.py)；benchmark 不加载本目录的测试脚本。
 
 ## 运行
 

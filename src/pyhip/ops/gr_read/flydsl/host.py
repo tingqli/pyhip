@@ -14,10 +14,21 @@ from .down import make_down, make_decode_down
 from .up import make_up, make_decode_up
 
 
+def _prefill_rows_key(rows, shape):
+    if shape == QWEN4:
+        from .config_r256 import specialization_key
+        return specialization_key(rows)
+    return 0
+
+
 @cache
-def _launchers(config, shape=QWEN38, device_index=0):
+def _launchers(config, shape=QWEN38, device_index=0, rows_key=0):
     dm, dw, dn, dk, um, un, swizzle = config
-    down_kernel = make_down(n_splits=dn, block_m=dm, num_waves=dw, block_k=dk, swizzle_shift=swizzle, shape=shape)
+    down_options = dict(n_splits=dn, block_m=dm, num_waves=dw, block_k=dk,
+                        swizzle_shift=swizzle, shape=shape)
+    if shape == QWEN4:
+        down_options['rows_hint'] = rows_key
+    down_kernel = make_down(**down_options)
     up_kernel = make_up(n_splits=un, block_m=um, shape=shape)
 
     # A FlyDSL 0.5.5 JitFunction owns loaded HIP modules. Custom compile hints
@@ -25,8 +36,8 @@ def _launchers(config, shape=QWEN38, device_index=0):
     # launcher objects, including the individually compiled stage entry points.
     if shape == QWEN4:
         @flyc.jit
-        def down(X: fx.Tensor, W: fx.Tensor, P: fx.Tensor, Queue: fx.Tensor, rows: fx.Int64, stream: fx.Stream):
-            down_kernel(X, W, P, Queue, rows, stream)
+        def down(X: fx.Tensor, W: fx.Tensor, P: fx.Tensor, Workspace: fx.Tensor, rows: fx.Int64, stream: fx.Stream):
+            down_kernel(X, W, P, Workspace, rows, stream)
     else:
         @flyc.jit
         def down(X: fx.Tensor, W: fx.Tensor, P: fx.Tensor, rows: fx.Int64, stream: fx.Stream):
@@ -42,14 +53,14 @@ def _launchers(config, shape=QWEN38, device_index=0):
 
 
 @cache
-def _prefill_pair_launcher(config, shape=QWEN38, device_index=0):
-    down, up = _launchers(config, shape, device_index)
+def _prefill_pair_launcher(config, shape=QWEN38, device_index=0, rows_key=0):
+    down, up = _launchers(config, shape, device_index, rows_key)
 
     if shape == QWEN4:
         @flyc.jit
         def launch(X: fx.Tensor, WD: fx.Tensor, WU: fx.Tensor, P: fx.Tensor,
-                   Y: fx.Tensor, Queue: fx.Tensor, rows: fx.Int64, stream: fx.Stream):
-            down(X, WD, P, Queue, rows, stream)
+                   Y: fx.Tensor, Workspace: fx.Tensor, rows: fx.Int64, stream: fx.Stream):
+            down(X, WD, P, Workspace, rows, stream)
             up(X, WU, P, Y, rows, stream)
     else:
         @flyc.jit
@@ -76,8 +87,8 @@ class GRReadPrefill:
     Pass weights from prepare_weights(), once per original weight pair. Instances
     for different T share those tensors and own separate P/Y workspaces. Prepare
     before hot execution; each nonempty call submits Down and Up through one
-    compiled host entry on the current stream. Qwen4 Down includes a selective
-    rounding-repair launch and owns an Int32 queue. The next call overwrites output.
+    compiled host entry on the current stream. Qwen4 Down includes an
+    ordered split-K reduction and owns FP32 partial workspace. The next call overwrites output.
     Concurrent streams need separate instances. Optional P/Y buffers must be
     independent of X and the weights.
     """
@@ -97,6 +108,7 @@ class GRReadPrefill:
                           RuntimeWarning, stacklevel=2)
         self.w_down, self.w_up = packed_down, packed_up
         self.config = select_prefill_config(rows, props.multi_processor_count, self.shape)
+        self.rows_key = _prefill_rows_key(rows, self.shape)
         self.down_config = self.config[:4]
         self.up_config = self.config[4:6]
         self.partial = partial if partial is not None else torch.empty(
@@ -105,26 +117,28 @@ class GRReadPrefill:
             (rows, H), dtype=torch.bfloat16, device=self.device)
         _check_buffer(self.partial, (rows, R), torch.bfloat16, self.device, 'partial')
         _check_buffer(self.output, (rows, H), torch.bfloat16, self.device, 'output')
-        self.correction_workspace = None
+        self.down_workspace = None
+        self.down_kernel_launches = 1 if rows else 0
         if self.shape == QWEN4:
-            from .down_r256 import correction_workspace_elements
-            self.correction_workspace = torch.empty(
-                (correction_workspace_elements(rows),), dtype=torch.int32, device=self.device)
+            from .config_r256 import workspace_elements, kernel_launches
+            self.down_kernel_launches = kernel_launches(rows)
+            self.down_workspace = torch.empty(
+                (workspace_elements(rows),), dtype=torch.float32, device=self.device)
         self.down = self.up = self.dispatch = None
         if rows:
             with torch.cuda.device(self.device):
                 # compile() executes once: all example tensors have their full size.
                 x = torch.zeros((rows, K), dtype=torch.bfloat16, device=self.device)
                 stream = torch.cuda.current_stream(self.device)
-                down, up = _launchers(self.config, self.shape, self.device.index)
+                down, up = _launchers(self.config, self.shape, self.device.index, self.rows_key)
                 down_args = (x, self.w_down, self.partial)
                 pair_args = (x, self.w_down, self.w_up, self.partial, self.output)
-                if self.correction_workspace is not None:
-                    down_args += (self.correction_workspace,)
-                    pair_args += (self.correction_workspace,)
+                if self.down_workspace is not None:
+                    down_args += (self.down_workspace,)
+                    pair_args += (self.down_workspace,)
                 self.down = flyc.compile(down, *down_args, rows, stream)
                 self.up = flyc.compile(up, x, self.w_up, self.partial, self.output, rows, stream)
-                self.dispatch = flyc.compile(_prefill_pair_launcher(self.config, self.shape, self.device.index),
+                self.dispatch = flyc.compile(_prefill_pair_launcher(self.config, self.shape, self.device.index, self.rows_key),
                                              *pair_args, rows, stream)
 
     def _check_input(self, x):
@@ -141,8 +155,8 @@ class GRReadPrefill:
                 return self.run_down(x)
         if self.rows:
             args = (x, self.w_down, self.partial)
-            if self.correction_workspace is not None:
-                args += (self.correction_workspace,)
+            if self.down_workspace is not None:
+                args += (self.down_workspace,)
             self.down(*args, self.rows, torch.cuda.current_stream(self.device))
         return self.partial
 
@@ -164,8 +178,8 @@ class GRReadPrefill:
         if self.rows:
             stream = torch.cuda.current_stream(self.device)
             args = (x, self.w_down, self.w_up, self.partial, self.output)
-            if self.correction_workspace is not None:
-                args += (self.correction_workspace,)
+            if self.down_workspace is not None:
+                args += (self.down_workspace,)
             self.dispatch(*args, self.rows, stream)
         return self.output
 
@@ -251,21 +265,21 @@ def _device_properties(device):
 
 @lru_cache(maxsize=128)
 def _prefill_config(rows, compute_units, shape=QWEN38):
-    """Cache small host-side metadata, without specializing GPU code for each T."""
+    """Cache the physical tile configuration; numerical row policy is separate."""
     return select_prefill_config(rows, compute_units, shape)
 
 
-def _compile_call(rows, config, x, packed_down, packed_up, partial, output, stream, shape=QWEN38, *, correction=None):
+def _compile_call(rows, config, x, packed_down, packed_up, partial, output, stream, shape=QWEN38, *, workspace=None):
     # compile() executes the call once. Use the full, initialized caller inputs
     # and return that first result without launching a second time.
-    # One compiled entry submits both stages. Qwen4 prefill Down has two launches.
+    # One compiled entry submits all stages, including any Qwen4 tail group.
     if rows <= DECODE_MAX_ROWS:
         return flyc.compile(_decode_pair_launcher(rows, shape, x.device.index), x.view(-1), packed_down,
                             packed_up, partial, output.view(-1), stream)
     args = (x, packed_down, packed_up, partial, output)
     if shape == QWEN4:
-        args += (correction,)
-    return flyc.compile(_prefill_pair_launcher(config, shape, x.device.index), *args, rows, stream)
+        args += (workspace,)
+    return flyc.compile(_prefill_pair_launcher(config, shape, x.device.index, _prefill_rows_key(rows, shape)), *args, rows, stream)
 
 
 def gr_read(x, packed_down, packed_up, *, output=None):
@@ -275,11 +289,12 @@ def gr_read(x, packed_down, packed_up, *, output=None):
     (Qwen4) on a ROCm device; weights come from
     prepare_weights(). T1..64 uses exact-row decode. Prefill starts at T65, with
     actual-row configuration selection and runtime rows. Configurations share
-    compiled code across T. Qwen4 prefill uses BF16 MFMA / FP32 compensated
-    Down and selective rounding repair, retaining its BF16 D/P boundaries.
+    compiled code across compatible row policies. Qwen4 prefill uses BF16 MFMA,
+    ordered FP32 split-K and the original BF16 D/P boundaries.
     No input rows are padded or copied.
     Every nonempty call uses one compiled host entry. Qwen4 prefill launches
-    Down, rounding repair, then Up; the other paths retain two kernels.
+    Down, reduction/SiLU, then Up. A partial final 1024-row group can require
+    an additional Down/reduction pair; the other model retains two kernels.
     The result is [T,2560] or [T,2048], respectively; if output is supplied, it is written and returned.
 
     Warm the needed shapes/configurations on each device before Graph capture.
@@ -319,7 +334,13 @@ def gr_read(x, packed_down, packed_up, *, output=None):
 
     props = _device_properties(device)
     config = rows if rows <= DECODE_MAX_ROWS else _prefill_config(rows, props.multi_processor_count, shape)
-    key = (device.index, props.gcnArchName, config, shape)
+    cache_config = config
+    if shape == QWEN4 and 65 <= rows <= 128:
+        # The small-row dispatcher contains all three numerical schedules.
+        cache_config = ('qwen4_small_prefill', config[4], config[5])
+    key = (device.index, props.gcnArchName, cache_config, shape)
+    if rows > DECODE_MAX_ROWS and shape == QWEN4:
+        key += (_prefill_rows_key(rows, shape),)
     dispatch = _compiled_calls.get(key)
     if dispatch is None and torch.cuda.is_current_stream_capturing():
         raise RuntimeError('gr_read must be warmed on this device before Graph capture')
@@ -328,24 +349,24 @@ def gr_read(x, packed_down, packed_up, *, output=None):
         output = torch.empty((rows, H), dtype=x.dtype, device=device)
     partial = torch.empty((decode_split_k(rows, shape) * rows * R,) if rows <= DECODE_MAX_ROWS else (rows, R),
                           dtype=torch.float32 if rows <= DECODE_MAX_ROWS else torch.bfloat16, device=device)
-    correction = None
+    workspace = None
     if rows > DECODE_MAX_ROWS and shape == QWEN4:
-        from .down_r256 import correction_workspace_elements
-        correction = torch.empty((correction_workspace_elements(rows),), dtype=torch.int32, device=device)
+        from .config_r256 import workspace_elements
+        workspace = torch.empty((workspace_elements(rows),), dtype=torch.float32, device=device)
     stream = torch.cuda.current_stream(device)
     if dispatch is None:
         with _compile_lock:
             dispatch = _compiled_calls.get(key)
             if dispatch is None:
                 args = (rows, config, x, packed_down, packed_up, partial, output, stream, shape)
-                dispatch = (_compile_call(*args, correction=correction) if correction is not None
+                dispatch = (_compile_call(*args, workspace=workspace) if workspace is not None
                             else _compile_call(*args))
                 _compiled_calls[key] = dispatch
                 return output
     if rows <= DECODE_MAX_ROWS:
         dispatch(x.view(-1), packed_down, packed_up, partial, output.view(-1), stream)
-    elif correction is not None:
-        dispatch(x, packed_down, packed_up, partial, output, correction, rows, stream)
+    elif workspace is not None:
+        dispatch(x, packed_down, packed_up, partial, output, workspace, rows, stream)
     else:
         dispatch(x, packed_down, packed_up, partial, output, rows, stream)
     return output

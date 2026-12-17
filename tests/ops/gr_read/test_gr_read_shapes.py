@@ -232,9 +232,9 @@ def test_qwen4_graph_scratch_guards(gpu, rows, monkeypatch):
     partial = next(t for t, _ in allocations if t.shape == p_shape)
     assert partial.dtype == (torch.float32 if rows <= 64 else torch.bfloat16)
     if rows >= 65:
-        from pyhip.ops.gr_read.flydsl.down_r256 import correction_workspace_elements
-        queue = next(t for t, _ in allocations if t.dtype == torch.int32)
-        assert queue.shape == (correction_workspace_elements(rows),)
+        from pyhip.ops.gr_read.flydsl.config_r256 import workspace_elements
+        workspace = next(t for t, _ in allocations if t.dtype == torch.float32)
+        assert workspace.shape == (workspace_elements(rows),)
     original = x.clone()
     for live in (rows, 17, 0, rows):
         x.copy_(original).mul_(0.9)

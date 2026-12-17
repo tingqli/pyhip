@@ -251,15 +251,15 @@ class Case:
         self.pd, self.pu = pd, pu
         self.p = (torch.empty_like(reader.partial) if prepared_template is not None else reader.partial)
         self.y = (torch.empty_like(reader.output) if prepared_template is not None else reader.output)
-        self.queue = None
+        self.workspace = None
         if self.native_decode:
             self.down = flyc.compile(decode.down_launcher(rows, shape=self.shape), x.view(-1), pd, self.p, torch.cuda.current_stream(x.device))
             self.up = flyc.compile(decode.up_launcher(rows, shape=self.shape), x.view(-1), pu, self.p, self.y.view(-1), torch.cuda.current_stream(x.device))
         else:
             self.down, self.up = reader.down, reader.up
-            if reader.correction_workspace is not None:
-                self.queue = (torch.empty_like(reader.correction_workspace) if prepared_template is not None
-                              else reader.correction_workspace)
+            if reader.down_workspace is not None:
+                self.workspace = (torch.empty_like(reader.down_workspace) if prepared_template is not None
+                              else reader.down_workspace)
         self.baseline_backend = self.baseline_call = None
         self.baseline_wd = self.baseline_wu = None
         if triton_mix is not None:
@@ -269,7 +269,7 @@ class Case:
         self.baseline_y = None
         if not self.native_decode:
             # Reuse compiled code across weight pairs, but give each stage its
-            # own P/Y/queue and pass that pair's weights explicitly.
+            # own P/Y/workspace and pass that pair's weights explicitly.
             self.run('down')
             self.run('up')
 
@@ -282,8 +282,8 @@ class Case:
         if scope == 'down':
             if self.native_decode:
                 self.down(self.x.view(-1), self.pd, self.p, stream)
-            elif self.queue is not None:
-                self.down(self.x, self.pd, self.p, self.queue, self.rows, stream)
+            elif self.workspace is not None:
+                self.down(self.x, self.pd, self.p, self.workspace, self.rows, stream)
             else:
                 self.down(self.x, self.pd, self.p, self.rows, stream)
         elif scope == 'up':
@@ -453,7 +453,7 @@ def benchmark_decode_rows(rows, pairs, args, dep, emit, packed_pairs=None):
         emit({'type': 'addresses', 'rows': rows, 'total_entry': 'gr_read',
               'total_partial': 'actual capture allocations in total_calls; P_stages belongs to Down/Up stage graphs',
               'total_calls': total_calls,
-              'buffers': [{k: address(v) for (k, v) in (('X', c.x), ('WD_raw', c.wd), ('WU_raw', c.wu), ('WD_packed', c.pd), ('WU_packed', c.pu), ('P_stages', c.p), ('Q_stages', c.queue), ('Y', c.y), ('Baseline_WD', c.baseline_wd), ('Baseline_WU', c.baseline_wu), ('Baseline_Y', c.baseline_y)) if v is not None} for c in cases]})
+              'buffers': [{k: address(v) for (k, v) in (('X', c.x), ('WD_raw', c.wd), ('WU_raw', c.wu), ('WD_packed', c.pd), ('WU_packed', c.pu), ('P_stages', c.p), ('Workspace_stages', c.workspace), ('Y', c.y), ('Baseline_WD', c.baseline_wd), ('Baseline_WU', c.baseline_wu), ('Baseline_Y', c.baseline_y)) if v is not None} for c in cases]})
     torch.cuda.synchronize()
     values = {scope: [] for scope in scopes}
     for round_index in range(args.rounds):
@@ -520,8 +520,8 @@ def benchmark_prefill_batch(rows, args, emit):
             addresses.append({name: tensor_address(tensor, output=name == "Y") for name, tensor in zip(
                 ("X", "W_down", "W_up", "P_stages", "Y"),
                 (input_x, reader.w_down, reader.w_up, partial, output))})
-            if reader.correction_workspace is not None:
-                addresses[-1]['Q_stages'] = tensor_address(reader.correction_workspace)
+            if reader.down_workspace is not None:
+                addresses[-1]['Workspace_stages'] = tensor_address(reader.down_workspace)
             calls["down"].append(lambda x=input_x, r=reader: r.run_down(x))
             calls["up"].append(lambda x=input_x, r=reader: r.run_up(x))
             calls["total"].append(lambda x=input_x, r=reader: gr_read(x, r.w_down, r.w_up, output=r.output))
@@ -600,11 +600,11 @@ def benchmark_prefill_batch(rows, args, emit):
                   f"{scope}: {elapsed:.3f} us", flush=True)
         return {"complete": True, "rows": rows, "down_n_splits": dn,
                 "accuracy_reference": "torch_bf16",
-                "down_accumulation": "bf16_mfma_fp32_compensated" if shape.h == 2048 else "bf16_mfma_fp32",
-                "down_kernel_launches": 2 if readers[0].correction_workspace is not None else 1,
-                "total_kernel_launches": 3 if readers[0].correction_workspace is not None else 2,
-                "correction_workspace_elements": (readers[0].correction_workspace.numel()
-                                                  if readers[0].correction_workspace is not None else 0),
+                "down_accumulation": "bf16_mfma_fp32_splitk" if shape.h == 2048 else "bf16_mfma_fp32",
+                "down_kernel_launches": readers[0].down_kernel_launches,
+                "total_kernel_launches": readers[0].down_kernel_launches + 1,
+                "down_workspace_elements": (readers[0].down_workspace.numel()
+                                                  if readers[0].down_workspace is not None else 0),
                 "down_block_m": dm, "down_num_waves": dw, "down_block_k": dk,
                 "up_block_m": um, "n_splits": un, "timings": timings,
                 "buffers": args.buffers, "warmup_each": args.warmup, "samples_each": args.iters,
@@ -904,7 +904,7 @@ def write_markdown_report(path, args, results, environments, hardware, started_a
         shape = testing().resolve_shape(getattr(args, 'shape', 'qwen38'))
         print(f'Run started: {started_at}. Dimensions: BF16 X[T,{shape.k}], C={shape.c}, H={shape.h}, R={shape.r}.\n')
         print('Total calls `gr_read(..., output=out)` with an internally allocated P. '
-              'Qwen4 prefill also allocates its correction queue; Y is reused. '
+              'Qwen4 prefill also allocates FP32 split-K workspace; Y is reused. '
               'Packing, compilation and correctness checks are outside timing.\n')
         if hardware is not None:
             card, limit = hardware['card'], hardware['limit']
