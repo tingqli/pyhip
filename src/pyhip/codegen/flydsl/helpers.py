@@ -375,12 +375,16 @@ _GFX94X_BITS = {
 
 @functools.cache
 def _raw_ptr_buffer_load_op_aux_type_is_ir_value():
-    try:
-        # introduced by https://github.com/llvm/llvm-project/pull/198875
-        policy = ir.Attribute.parse("#rocdl<gfx942_cache_policy sc0|nt>")
-    except Exception as e:
+    # Generated MLIR bindings expose operands as positional parameters and
+    # attributes as keyword-only parameters. Attribute assembly syntax can
+    # change independently (as in FlyDSL 0.5.5), so it is not an API probe.
+    aux = inspect.signature(rocdl.RawPtrBufferLoadOp.__init__).parameters["aux"]
+    if aux.kind is inspect.Parameter.KEYWORD_ONLY:
+        return False
+    if aux.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD):
         return True
-    return False
+    raise TypeError(f"Unsupported RawPtrBufferLoadOp aux parameter: {aux}")
 
 def rocdl_aux(spec = ""):
     """将 gfx942/gfx950 缓存策略名称转换为 i32 value 或 MLIR I32Attr"""

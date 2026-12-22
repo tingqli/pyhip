@@ -18,6 +18,13 @@ The default collection is an explicit file list in [pytest.ini](../pytest.ini),
 not every test under this directory. Existing test source, parameter matrices,
 assertions, tolerances, and skip rules are unchanged.
 
+[test_flydsl_aux.py](codegen/test_flydsl_aux.py) is a CPU-side exception: it
+constructs raw-buffer load/store IR and checks that the aux representation is
+accepted without changing the cache-policy bits. It does not compile or launch
+a GPU kernel. This regression covers the FlyDSL 0.5.5 GRRead prefill failure and
+was also checked with FlyDSL 0.3.2. Run it directly with
+`python3 -m pytest tests/codegen/test_flydsl_aux.py -q`.
+
 GRRead is a separate, explicitly selected suite. It warns outside gfx942 and
 continues rather than skipping; its current gfx950 numerical failures are not
 part of the default regression baseline.
@@ -63,6 +70,8 @@ collection hooks:
 - **ASM codegen/runtime:** basic memory operations, scalar/vector expressions,
   integer division, control flow, SIMT, CSE/DCE/DSE, debug logging, LDS tensors,
   workgroup loads, swizzle, reduction, softmax, and the score/value MFMA check.
+- **FlyDSL bindings:** raw-buffer aux operand/attribute compatibility and policy
+  bit preservation, independent of GPU hardware.
 - **Installed GEMM:** all existing correctness cases in
   [test_cdna4.py](ops/gemm/test_cdna4.py) and
   [test_a4w4_mxfp4.py](ops/gemm/test_a4w4_mxfp4.py), plus the newly merged FlyDSL
