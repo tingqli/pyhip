@@ -375,6 +375,12 @@ _GFX94X_BITS = {
 
 @functools.cache
 def _raw_ptr_buffer_load_op_aux_type_is_ir_value():
+    """Detect the generated binding's operand/attribute contract for ``aux``.
+
+    FlyDSL 0.5.5 and 0.6.0 expose ``aux`` as a keyword-only attribute;
+    older operand bindings use a positional parameter. Probe that contract
+    rather than the package version or the attribute's printed syntax.
+    """
     # Generated MLIR bindings expose operands as positional parameters and
     # attributes as keyword-only parameters. Attribute assembly syntax can
     # change independently (as in FlyDSL 0.5.5), so it is not an API probe.
@@ -387,7 +393,14 @@ def _raw_ptr_buffer_load_op_aux_type_is_ir_value():
     raise TypeError(f"Unsupported RawPtrBufferLoadOp aux parameter: {aux}")
 
 def rocdl_aux(spec = ""):
-    """将 gfx942/gfx950 缓存策略名称转换为 i32 value 或 MLIR I32Attr"""
+    """Encode gfx942/gfx950 cache policy bits for raw buffer load/store ops.
+
+    ``spec`` is an integer bit mask or space-separated policy names such as
+    ``"sc0 nt"``. Return an i32 SSA value for operand bindings or an integer
+    attribute for attribute bindings, including FlyDSL 0.5.5 and 0.6.0.
+    The binding adaptation preserves the policy bits; it does not change
+    the caller's cache policy or insert memory operations.
+    """
     if isinstance(spec, int):
         value = spec
     else:

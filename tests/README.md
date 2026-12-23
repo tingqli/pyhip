@@ -22,8 +22,16 @@ assertions, tolerances, and skip rules are unchanged.
 constructs raw-buffer load/store IR and checks that the aux representation is
 accepted without changing the cache-policy bits. It does not compile or launch
 a GPU kernel. This regression covers the FlyDSL 0.5.5 GRRead prefill failure and
-was also checked with FlyDSL 0.3.2. Run it directly with
+was also checked with FlyDSL 0.3.2 and 0.6.0. Run it directly with
 `python3 -m pytest tests/codegen/test_flydsl_aux.py -q`.
+
+FlyDSL 0.6.0 was additionally checked on gfx942 with Python 3.10 and the
+existing ROCm Torch/Triton stack: GRRead decode T=1/64 (396 graph replays),
+prefill T=128/2560/3072, selected QSA indexer prefill/decode/verify cases,
+and QSA attention group=12 (TP2), including graph replay. The existing aux
+binding adaptation passed without further kernel changes. This is selected
+correctness coverage, not a full architecture/shape matrix or a performance
+comparison between FlyDSL versions.
 
 GRRead is a separate, explicitly selected suite. It warns outside gfx942 and
 continues rather than skipping; its current gfx950 numerical failures are not
